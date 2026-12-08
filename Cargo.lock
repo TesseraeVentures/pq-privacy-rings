@@ -275,6 +275,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pq-migration"
+version = "0.1.0"
+dependencies = [
+ "pq-core",
+ "pq-wots-ref",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "pq-privacy-rings-program"
 version = "0.1.0"
 dependencies = [

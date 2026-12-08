@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/wots-ref",
     "crates/pq-core",
+    "crates/pq-migration",
     "program",
 ]
 

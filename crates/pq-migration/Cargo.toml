@@ -1,0 +1,14 @@
+[package]
+name = "pq-migration"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license = "LicenseRef-BSL-1.1"
+description = "Classical-to-PQ shielded note migration bridge and Ed25519-PoKoS seed recovery commitments for Solana Privacy Rings."
+
+[dependencies]
+pq-wots-ref = { path = "../wots-ref" }
+pq-core = { path = "../pq-core" }
+serde = { workspace = true }
+serde_json = { workspace = true }

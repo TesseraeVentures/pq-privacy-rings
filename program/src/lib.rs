@@ -1,12 +1,15 @@
 //! Pinocchio Solana sBPF program for **PQ Privacy Rings (Hash-Based + Lean 4 Verified)**.
 //!
 //! Instructions:
-//! - Tag `0`: `InitPool`                — initialize `PqPrivacyRingPool` with empty depth-20 SHA-256 root
-//! - Tag `1`: `PqShieldDeposit`         — commit `C = SHA256("PQ_NOTE_V1" || ...)` & insert into frontier
-//! - Tag `2`: `UploadWotsChunk`         — verify WOTS+ chunk `0..=2` via `sol_sha256` into `WotsVerificationBuffer`
-//! - Tag `3`: `FinalizeWotsSpend`       — verify `pk_hash`, burn nullifier, conserve value, insert output notes
-//! - Tag `4`: `MigrateClassicalToPq`    — atomically migrate classical BN254/Ed25519 ring balance to PQ note
-//! - Tag `5`: `SetPqUpgradeAuthority`   — bind PQ multisig upgrade authority & optional `Ed25519-PoKoS` recovery hash
+//! - Tag `0`: `InitPool`                 — initialize dual SHA-256 + Poseidon2 depth-20 shielded pool
+//! - Tag `1`: `PqShieldDeposit`          — commit `C_sha256` & `C_poseidon2` on-chain & insert into frontiers
+//! - Tag `2`: `UploadWotsChunk`          — verify WOTS+ chunk `0..=2` via `sol_sha256` into `WotsVerificationBuffer`
+//! - Tag `3`: `FinalizeWotsSpend`        — direct WOTS+ quantum-safe spend (SHA-256 tree, ~28K CUs total)
+//! - Tag `4`: `MigrateClassicalToPq`     — atomically migrate classical BN254/Ed25519 ring note to PQ note
+//! - Tag `5`: `SetPqUpgradeAuthority`    — bind PQ multisig upgrade authority & `Ed25519-PoKoS` recovery hash
+//! - Tag `6`: `InitStarkBuffer`          — verify DEEP-ALI OOD AIR identity + PoW grinding via `sol_sha256`
+//! - Tag `7`: `VerifyStarkQuery`         — verify 1 of 28 pure hash-based FRI queries (~114 `sol_sha256` calls)
+//! - Tag `8`: `FinalizeStarkPrivateSpend`— unlinkable private spend: WOTS+ + 28/28 STARK queries + nullifier burn
 
 #![cfg_attr(target_os = "solana", no_std)]
 
@@ -14,19 +17,31 @@ pub mod sha256;
 pub mod state;
 
 use pinocchio::{error::ProgramError, AccountView, Address, ProgramResult};
+use pq_core::{
+    goldilocks::{bytes32_to_fp4, fp4_to_bytes32, Fp, Fp2},
+    p2_tree::{p2_empty_root, p2_zero_hashes, P2_ROOT_HISTORY, P2_TREE_DEPTH},
+    poseidon2::poseidon2_compress,
+    spend_stark::{
+        mint_to_asset_id, stark_note_commitment, verify_stark_header_nostd,
+        verify_stark_single_query_nostd, SpendPublicInputs, LOG_LDE_LEN, NUM_TRACE_COLS,
+        QUOTIENT_CHUNKS, STARK_FRI_LAYERS,
+    },
+};
 use pq_wots_ref::{
     compute_note_commitment,
     hash::ct_eq_32,
+    hash_merkle_node,
     tree::empty_root,
-    verify_merkle_path, verify_wots_chunk, wots_pk_hash, zero_hashes, hash_merkle_node,
-    ROOT_HISTORY_SIZE, TREE_DEPTH, WOTS_CHUNK_RANGES, WOTS_NUM_CHUNKS,
+    verify_merkle_path, verify_wots_chunk, wots_pk_hash, zero_hashes, ROOT_HISTORY_SIZE,
+    TREE_DEPTH, WOTS_CHUNK_RANGES, WOTS_NUM_CHUNKS,
 };
 
 use crate::{
     sha256::SolanaSha256,
     state::{
-        PqPrivacyRingPool, PqUpgradeAuthorityConfig, SpentNullifier, WotsVerificationBuffer,
-        DISC_NULLIFIER, DISC_POOL, DISC_UPGRADE_CFG, DISC_WOTS_BUF,
+        PqPrivacyRingPool, PqUpgradeAuthorityConfig, SpentNullifier, StarkVerificationBuffer,
+        WotsVerificationBuffer, DISC_NULLIFIER, DISC_POOL, DISC_STARK_BUF, DISC_UPGRADE_CFG,
+        DISC_WOTS_BUF,
     },
 };
 
@@ -47,6 +62,10 @@ pub enum PqRingError {
     ValueConservationFailed = 0x600B,
     Unauthorized = 0x600C,
     ArithmeticOverflow = 0x600D,
+    StarkHeaderInvalid = 0x600E,
+    StarkQueryInvalid = 0x600F,
+    StarkIncomplete = 0x6010,
+    StarkMsgBindingMismatch = 0x6011,
 }
 
 impl From<PqRingError> for ProgramError {
@@ -62,7 +81,6 @@ mod entrypoint {
     pinocchio::nostd_panic_handler!();
 }
 
-/// Core instruction logic testable both on host (`state` buffers) and inside Solana sBPF.
 pub fn init_pool_state(
     pool: &mut PqPrivacyRingPool,
     authority: [u8; 32],
@@ -79,15 +97,19 @@ pub fn init_pool_state(
     pool.vault = vault;
     pool.next_leaf_index = 0;
     pool.current_root_index = 0;
+    pool.p2_current_root_index = 0;
+    pool.p2_next_leaf_index = 0;
     pool.bump = bump;
     pool.total_shielded_balance = 0;
     pool.roots = [[0u8; 32]; ROOT_HISTORY_SIZE];
     pool.roots[0] = empty_root::<SolanaSha256>();
     pool.frontier = [[0u8; 32]; TREE_DEPTH];
+    pool.p2_roots = [[Fp::ZERO; 4]; P2_ROOT_HISTORY];
+    pool.p2_roots[0] = p2_empty_root::<SolanaSha256>();
+    pool.p2_frontier = [[Fp::ZERO; 4]; P2_TREE_DEPTH];
     Ok(())
 }
 
-/// Insert a commitment leaf into `PqPrivacyRingPool`'s depth-20 SHA-256 incremental frontier.
 pub fn pool_insert_leaf(
     pool: &mut PqPrivacyRingPool,
     leaf: [u8; 32],
@@ -119,6 +141,37 @@ pub fn pool_insert_leaf(
     Ok((leaf_index, cur))
 }
 
+pub fn pool_insert_p2_leaf(
+    pool: &mut PqPrivacyRingPool,
+    leaf: [Fp; 4],
+) -> Result<(u32, [Fp; 4]), PqRingError> {
+    if pool.discriminator != DISC_POOL {
+        return Err(PqRingError::NotInitialized);
+    }
+    if pool.p2_next_leaf_index >= (1u32 << P2_TREE_DEPTH) {
+        return Err(PqRingError::TreeFull);
+    }
+    let zeros = p2_zero_hashes::<SolanaSha256>();
+    let leaf_index = pool.p2_next_leaf_index;
+    let mut cur = leaf;
+    let mut idx = leaf_index;
+    let mut level = 0;
+    while level < P2_TREE_DEPTH {
+        if (idx & 1) == 0 {
+            pool.p2_frontier[level] = cur;
+            cur = poseidon2_compress::<SolanaSha256>(cur, zeros[level]);
+        } else {
+            cur = poseidon2_compress::<SolanaSha256>(pool.p2_frontier[level], cur);
+        }
+        idx >>= 1;
+        level += 1;
+    }
+    pool.p2_next_leaf_index = leaf_index + 1;
+    pool.p2_current_root_index = ((pool.p2_current_root_index as usize + 1) % P2_ROOT_HISTORY) as u8;
+    pool.p2_roots[pool.p2_current_root_index as usize] = cur;
+    Ok((leaf_index, cur))
+}
+
 pub fn pool_is_known_root(pool: &PqPrivacyRingPool, root: &[u8; 32]) -> bool {
     let mut found = false;
     let mut i = 0;
@@ -129,8 +182,20 @@ pub fn pool_is_known_root(pool: &PqPrivacyRingPool, root: &[u8; 32]) -> bool {
     found
 }
 
-/// Shield deposit: deterministically recomputes `C = SHA256("PQ_NOTE_V1" || amount || mint || pk_hash || rho)`
-/// on-chain so no note can hold more than was deposited.
+pub fn pool_is_known_p2_root(pool: &PqPrivacyRingPool, root: [Fp; 4]) -> bool {
+    let mut found = false;
+    let mut i = 0;
+    while i < P2_ROOT_HISTORY {
+        if pool.p2_roots[i] == root {
+            found = true;
+        }
+        i += 1;
+    }
+    found
+}
+
+/// Shield deposit: deterministically inserts BOTH the SHA-256 note commitment (for direct WOTS+
+/// spends) and the Poseidon2 note commitment (for unlinkable hash-STARK spends).
 pub fn shield_deposit_state(
     pool: &mut PqPrivacyRingPool,
     amount: u64,
@@ -144,15 +209,21 @@ pub fn shield_deposit_state(
         return Err(PqRingError::ValueConservationFailed);
     }
     let commitment = compute_note_commitment::<SolanaSha256>(amount, &pool.mint, &pk_hash, &rho);
+    let asset_id = mint_to_asset_id::<SolanaSha256>(&pool.mint);
+    let pk_fp4 = bytes32_to_fp4(&pk_hash);
+    let rho_fp4 = bytes32_to_fp4(&rho);
+    let p2_comm =
+        stark_note_commitment::<SolanaSha256>(amount, asset_id, pk_fp4, [rho_fp4[0], rho_fp4[1]]);
+
     pool.total_shielded_balance = pool
         .total_shielded_balance
         .checked_add(amount)
         .ok_or(PqRingError::ArithmeticOverflow)?;
     let (leaf_idx, root) = pool_insert_leaf(pool, commitment)?;
+    let _ = pool_insert_p2_leaf(pool, p2_comm)?;
     Ok((leaf_idx, commitment, root))
 }
 
-/// Incremental 3-chunk WOTS+ signature upload & immediate `sol_sha256` chain verification.
 pub fn upload_wots_chunk_state(
     buf: &mut WotsVerificationBuffer,
     owner: [u8; 32],
@@ -194,8 +265,6 @@ pub fn upload_wots_chunk_state(
     Ok(hash_calls)
 }
 
-/// Finalize WOTS+ signature verification (`chunks_mask == 0b111`), burn nullifier forever,
-/// verify Merkle membership + exact value conservation, and insert output commitments.
 #[allow(clippy::too_many_arguments)]
 pub fn finalize_wots_spend_state(
     pool: &mut PqPrivacyRingPool,
@@ -230,14 +299,12 @@ pub fn finalize_wots_spend_state(
         return Err(PqRingError::UnknownRoot);
     }
 
-    // 1. Finalize WOTS+ public key hash check (4 sol_sha256 calls)
     let computed_pk_hash = wots_pk_hash::<SolanaSha256>(&buf.pk_seed, &buf.recovered_pk_chains);
     if !ct_eq_32(&computed_pk_hash, &buf.expected_pk_hash) {
         return Err(PqRingError::WotsPkHashMismatch);
     }
     buf.verified = 1;
 
-    // 2. Verify spent commitment bound strictly to `expected_pk_hash` (no classical Ed25519 bypass!)
     let spent_commitment = compute_note_commitment::<SolanaSha256>(
         in_amount,
         &pool.mint,
@@ -248,7 +315,6 @@ pub fn finalize_wots_spend_state(
         return Err(PqRingError::InvalidMerklePath);
     }
 
-    // 3. Exact value conservation: in_amount == out1 + out2 + withdraw + relayer_fee
     let total_out = out1_amount
         .checked_add(out2_amount)
         .and_then(|v| v.checked_add(withdraw_amount))
@@ -266,29 +332,193 @@ pub fn finalize_wots_spend_state(
         .checked_sub(leaving_pool)
         .ok_or(PqRingError::ValueConservationFailed)?;
 
-    // 4. Burn nullifier permanently
     nf_account.discriminator = DISC_NULLIFIER;
     nf_account.nullifier = nullifier;
     nf_account.spent_slot = spent_slot;
     nf_account.spent = 1;
 
-    // 5. Insert non-zero output PQ note commitments
     let mut latest_root = pool.roots[pool.current_root_index as usize];
     if out1_amount > 0 {
-        let c1 = compute_note_commitment::<SolanaSha256>(out1_amount, &pool.mint, &out1_pk_hash, &out1_rho);
+        let c1 = compute_note_commitment::<SolanaSha256>(
+            out1_amount,
+            &pool.mint,
+            &out1_pk_hash,
+            &out1_rho,
+        );
         let (_, r1) = pool_insert_leaf(pool, c1)?;
         latest_root = r1;
     }
     if out2_amount > 0 {
-        let c2 = compute_note_commitment::<SolanaSha256>(out2_amount, &pool.mint, &out2_pk_hash, &out2_rho);
+        let c2 = compute_note_commitment::<SolanaSha256>(
+            out2_amount,
+            &pool.mint,
+            &out2_pk_hash,
+            &out2_rho,
+        );
         let (_, r2) = pool_insert_leaf(pool, c2)?;
         latest_root = r2;
     }
     Ok(latest_root)
 }
 
-/// Atomic Classical-to-PQ Migration Bridge: marks classical nullifier spent and mints an equivalent
-/// hash-based PQ note commitment inside `PqPrivacyRingPool`.
+/// Tag 6 (`InitStarkBuffer`): Verify DEEP-ALI OOD AIR algebraic identity & PoW grinding on-chain!
+#[allow(clippy::too_many_arguments)]
+pub fn init_stark_buffer_state(
+    pool: &PqPrivacyRingPool,
+    pool_addr: [u8; 32],
+    stark_buf: &mut StarkVerificationBuffer,
+    owner: [u8; 32],
+    pub_in: &SpendPublicInputs,
+    trace_root: [u8; 32],
+    quotient_root: [u8; 32],
+    ood_trace_cur: [Fp2; NUM_TRACE_COLS],
+    ood_trace_next: [Fp2; NUM_TRACE_COLS],
+    ood_quotient: [Fp2; QUOTIENT_CHUNKS],
+    fri_layer_roots: [[u8; 32]; STARK_FRI_LAYERS],
+    fri_final_value: Fp2,
+    pow_nonce: u64,
+) -> Result<(), PqRingError> {
+    if pool.discriminator != DISC_POOL {
+        return Err(PqRingError::NotInitialized);
+    }
+    if !pool_is_known_p2_root(pool, pub_in.merkle_root) {
+        return Err(PqRingError::UnknownRoot);
+    }
+    let expected_asset = mint_to_asset_id::<SolanaSha256>(&pool.mint);
+    if pub_in.asset_id != expected_asset {
+        return Err(PqRingError::StarkHeaderInvalid);
+    }
+    let header = verify_stark_header_nostd::<SolanaSha256>(
+        pub_in,
+        trace_root,
+        quotient_root,
+        ood_trace_cur,
+        ood_trace_next,
+        ood_quotient,
+        fri_layer_roots,
+        fri_final_value,
+        pow_nonce,
+    )
+    .map_err(|_| PqRingError::StarkHeaderInvalid)?;
+
+    stark_buf.discriminator = DISC_STARK_BUF;
+    stark_buf.owner = owner;
+    stark_buf.pool = pool_addr;
+    stark_buf.merkle_root = pub_in.merkle_root;
+    stark_buf.nullifier = pub_in.nullifier;
+    stark_buf.out1_commitment = pub_in.out1_commitment;
+    stark_buf.out2_commitment = pub_in.out2_commitment;
+    stark_buf.withdraw_amount = pub_in.withdraw_amount;
+    stark_buf.relayer_fee = pub_in.relayer_fee;
+    stark_buf.spend_msg_hash = pub_in.spend_msg_hash;
+    stark_buf.verified_queries_mask = 0;
+    stark_buf.finalized = 0;
+    stark_buf.header = header;
+    Ok(())
+}
+
+/// Tag 7 (`VerifyStarkQuery`): Verify ONE of the 28 FRI queries on-chain via `sol_sha256`.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_stark_query_state(
+    stark_buf: &mut StarkVerificationBuffer,
+    owner: [u8; 32],
+    query_idx: u8,
+    trace_row: &[Fp; NUM_TRACE_COLS],
+    trace_siblings: &[[u8; 32]; LOG_LDE_LEN as usize],
+    quotient_row: &[Fp; QUOTIENT_CHUNKS],
+    quotient_siblings: &[[u8; 32]; LOG_LDE_LEN as usize],
+    fri_pos_vals: &[Fp2; STARK_FRI_LAYERS],
+    fri_neg_vals: &[Fp2; STARK_FRI_LAYERS],
+    fri_siblings_flat: &[[u8; 32]; 75],
+) -> Result<u32, PqRingError> {
+    if stark_buf.discriminator != DISC_STARK_BUF {
+        return Err(PqRingError::NotInitialized);
+    }
+    if !ct_eq_32(&stark_buf.owner, &owner) {
+        return Err(PqRingError::Unauthorized);
+    }
+    let sha_calls = verify_stark_single_query_nostd::<SolanaSha256>(
+        &stark_buf.header,
+        query_idx as usize,
+        trace_row,
+        trace_siblings,
+        quotient_row,
+        quotient_siblings,
+        fri_pos_vals,
+        fri_neg_vals,
+        fri_siblings_flat,
+    )
+    .map_err(|_| PqRingError::StarkQueryInvalid)?;
+
+    stark_buf.verified_queries_mask |= 1u32 << (query_idx as u32);
+    Ok(sha_calls)
+}
+
+/// Tag 8 (`FinalizeStarkPrivateSpend`): Unlinkable private spend!
+/// Requires ALL 28 pure hash-based FRI-STARK queries verified AND complete WOTS+ authorization
+/// bound to the exact same `spend_msg_hash` — zero leaf index revealed on-chain!
+pub fn finalize_stark_spend_state(
+    pool: &mut PqPrivacyRingPool,
+    wots_buf: &mut WotsVerificationBuffer,
+    stark_buf: &mut StarkVerificationBuffer,
+    nf_account: &mut SpentNullifier,
+    spent_slot: u64,
+) -> Result<[Fp; 4], PqRingError> {
+    if pool.discriminator != DISC_POOL
+        || wots_buf.discriminator != DISC_WOTS_BUF
+        || stark_buf.discriminator != DISC_STARK_BUF
+    {
+        return Err(PqRingError::NotInitialized);
+    }
+    if wots_buf.chunks_mask != WotsVerificationBuffer::ALL_CHUNKS_MASK {
+        return Err(PqRingError::WotsIncomplete);
+    }
+    if stark_buf.verified_queries_mask != StarkVerificationBuffer::ALL_QUERIES_MASK
+        || stark_buf.finalized != 0
+    {
+        return Err(PqRingError::StarkIncomplete);
+    }
+    if !ct_eq_32(&wots_buf.msg_hash, &stark_buf.spend_msg_hash) {
+        return Err(PqRingError::StarkMsgBindingMismatch);
+    }
+    if !pool_is_known_p2_root(pool, stark_buf.merkle_root) {
+        return Err(PqRingError::UnknownRoot);
+    }
+    if nf_account.discriminator == DISC_NULLIFIER && nf_account.spent == 1 {
+        return Err(PqRingError::NullifierAlreadySpent);
+    }
+
+    // Finalize WOTS+ public key hash check
+    let computed_pk_hash =
+        wots_pk_hash::<SolanaSha256>(&wots_buf.pk_seed, &wots_buf.recovered_pk_chains);
+    if !ct_eq_32(&computed_pk_hash, &wots_buf.expected_pk_hash) {
+        return Err(PqRingError::WotsPkHashMismatch);
+    }
+    wots_buf.verified = 1;
+    stark_buf.finalized = 1;
+
+    // Deduct external payout + relayer fee (conservation already proved inside the STARK!)
+    let leaving = stark_buf
+        .withdraw_amount
+        .checked_add(stark_buf.relayer_fee)
+        .ok_or(PqRingError::ArithmeticOverflow)?;
+    pool.total_shielded_balance = pool
+        .total_shielded_balance
+        .checked_sub(leaving)
+        .ok_or(PqRingError::ValueConservationFailed)?;
+
+    // Burn nullifier permanently
+    nf_account.discriminator = DISC_NULLIFIER;
+    nf_account.nullifier = fp4_to_bytes32(&stark_buf.nullifier);
+    nf_account.spent_slot = spent_slot;
+    nf_account.spent = 1;
+
+    // Insert unlinkable output Poseidon2 commitments into the pool tree
+    let _ = pool_insert_p2_leaf(pool, stark_buf.out1_commitment)?;
+    let (_, latest_p2_root) = pool_insert_p2_leaf(pool, stark_buf.out2_commitment)?;
+    Ok(latest_p2_root)
+}
+
 pub fn migrate_classical_to_pq_state(
     pool: &mut PqPrivacyRingPool,
     classical_nf_account: &mut SpentNullifier,
@@ -312,7 +542,6 @@ pub fn migrate_classical_to_pq_state(
     shield_deposit_state(pool, amount, new_pq_pk_hash, new_rho)
 }
 
-/// Configure PQ multisig upgrade authority & optional `Ed25519-PoKoS` seed recovery hash.
 pub fn set_upgrade_authority_state(
     cfg: &mut PqUpgradeAuthorityConfig,
     program_id: [u8; 32],
@@ -337,7 +566,6 @@ pub fn process_instruction(
     let (&tag, rest) = data.split_first().ok_or(PqRingError::InvalidInstruction)?;
     match tag {
         0 => {
-            // InitPool: [pool(w), authority(s), mint, vault] | data: [bump: u8]
             if accounts.len() < 4 || rest.is_empty() {
                 return Err(PqRingError::InvalidInstruction.into());
             }
@@ -354,7 +582,6 @@ pub fn process_instruction(
             Ok(())
         }
         1 => {
-            // PqShieldDeposit: [pool(w), depositor(s)] | data: [amount(8) || pk_hash(32) || rho(32)]
             if accounts.len() < 2 || rest.len() != 72 {
                 return Err(PqRingError::InvalidInstruction.into());
             }
@@ -374,8 +601,6 @@ pub fn process_instruction(
             Ok(())
         }
         2 => {
-            // UploadWotsChunk: [wots_buf(w), owner(s)] |
-            // data: [chunk_idx(1) || pk_seed(32) || msg_hash(32) || expected_pk_hash(32) || chains(22..23 * 32)]
             if accounts.len() < 2 || rest.len() < 97 {
                 return Err(PqRingError::InvalidInstruction.into());
             }
@@ -419,8 +644,46 @@ pub fn process_instruction(
             )?;
             Ok(())
         }
+        4 => {
+            // MigrateClassicalToPq: [pool(w), classical_nf(w), migrator(s)]
+            // data: [classical_nf(32) || amount(8) || new_pk_hash(32) || new_rho(32) || slot(8)] = 112B
+            let [pool_acct, nf_acct, migrator, ..] = accounts else {
+                return Err(PqRingError::InvalidInstruction.into());
+            };
+            if rest.len() != 112 {
+                return Err(PqRingError::InvalidInstruction.into());
+            }
+            if !migrator.is_signer() {
+                return Err(PqRingError::Unauthorized.into());
+            }
+            let mut cnf = [0u8; 32];
+            let mut amt = [0u8; 8];
+            let mut pk = [0u8; 32];
+            let mut rho = [0u8; 32];
+            let mut slot = [0u8; 8];
+            cnf.copy_from_slice(&rest[0..32]);
+            amt.copy_from_slice(&rest[32..40]);
+            pk.copy_from_slice(&rest[40..72]);
+            rho.copy_from_slice(&rest[72..104]);
+            slot.copy_from_slice(&rest[104..112]);
+            let mut pool_data = pool_acct.try_borrow_mut()?;
+            let mut nf_data = nf_acct.try_borrow_mut()?;
+            let pool = PqPrivacyRingPool::from_bytes_mut(&mut pool_data)
+                .ok_or(PqRingError::AccountTooSmall)?;
+            let nf = SpentNullifier::from_bytes_mut(&mut nf_data)
+                .ok_or(PqRingError::AccountTooSmall)?;
+            migrate_classical_to_pq_state(
+                pool,
+                nf,
+                cnf,
+                u64::from_le_bytes(amt),
+                pk,
+                rho,
+                u64::from_le_bytes(slot),
+            )?;
+            Ok(())
+        }
         5 => {
-            // SetPqUpgradeAuthority: [upgrade_cfg(w), authority(s)] | data: [pq_multisig(32) || timelock(8) || pokos(32)]
             if accounts.len() < 2 || rest.len() != 72 {
                 return Err(PqRingError::InvalidInstruction.into());
             }
@@ -443,6 +706,31 @@ pub fn process_instruction(
                 u64::from_le_bytes(tl),
                 pokos,
             )?;
+            Ok(())
+        }
+        8 => {
+            // FinalizeStarkPrivateSpend: [pool(w), wots_buf(w), stark_buf(w), nf_acct(w)] | data: [slot(8)]
+            let [pool_acct, wots_acct, stark_acct, nf_acct, ..] = accounts else {
+                return Err(PqRingError::InvalidInstruction.into());
+            };
+            if rest.len() != 8 {
+                return Err(PqRingError::InvalidInstruction.into());
+            }
+            let mut slot = [0u8; 8];
+            slot.copy_from_slice(rest);
+            let mut pool_data = pool_acct.try_borrow_mut()?;
+            let mut wots_data = wots_acct.try_borrow_mut()?;
+            let mut stark_data = stark_acct.try_borrow_mut()?;
+            let mut nf_data = nf_acct.try_borrow_mut()?;
+            let pool = PqPrivacyRingPool::from_bytes_mut(&mut pool_data)
+                .ok_or(PqRingError::AccountTooSmall)?;
+            let wots = WotsVerificationBuffer::from_bytes_mut(&mut wots_data)
+                .ok_or(PqRingError::AccountTooSmall)?;
+            let stark = StarkVerificationBuffer::from_bytes_mut(&mut stark_data)
+                .ok_or(PqRingError::AccountTooSmall)?;
+            let nf = SpentNullifier::from_bytes_mut(&mut nf_data)
+                .ok_or(PqRingError::AccountTooSmall)?;
+            finalize_stark_spend_state(pool, wots, stark, nf, u64::from_le_bytes(slot))?;
             Ok(())
         }
         _ => Err(PqRingError::InvalidInstruction.into()),

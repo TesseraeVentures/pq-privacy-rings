@@ -138,3 +138,247 @@ fn full_pinocchio_state_machine_deposit_chunked_wots_spend_and_replay_protection
         Err(PqRingError::NullifierAlreadySpent)
     );
 }
+
+#[test]
+fn end_to_end_unlinkable_stark_plus_wots_plus_mlkem_private_spend() {
+    use pq_core::{
+        fri::FRI_NUM_QUERIES,
+        goldilocks::{bytes32_to_fp4, Fp, Fp2},
+        p2_tree::{p2_zero_hashes, P2_TREE_DEPTH},
+        poseidon2::poseidon2_compress,
+        seal::{open_note, seal_note_with_seed, sealed_notes_batch_hash, MlKemViewingKeypair, NotePlaintext},
+        spend_stark::{
+            mint_to_asset_id, prove_spend_stark, stark_note_commitment, stark_nullifier,
+            SpendPublicInputs, SpendWitness, LOG_LDE_LEN, STARK_FRI_LAYERS,
+        },
+    };
+    use pq_privacy_rings_program::{
+        finalize_stark_spend_state, init_stark_buffer_state, verify_stark_query_state,
+        state::StarkVerificationBuffer,
+    };
+
+    let mut pool = Box::new(unsafe { core::mem::zeroed::<PqPrivacyRingPool>() });
+    let mut wots_buf = Box::new(unsafe { core::mem::zeroed::<WotsVerificationBuffer>() });
+    let mut stark_buf = Box::new(unsafe { core::mem::zeroed::<StarkVerificationBuffer>() });
+    let mut nf_acct = unsafe { core::mem::zeroed::<SpentNullifier>() };
+
+    let authority = [0x01u8; 32];
+    let mint = [0xABu8; 32];
+    let vault = [0x03u8; 32];
+    init_pool_state(&mut pool, authority, mint, vault, 254).unwrap();
+
+    // 1. Deposit 5 notes into the dual SHA-256 + Poseidon2 pool; we will unlinkably spend leaf #3!
+    let target_idx = 3usize;
+    let sk_seed_bytes = [0x42u8; 32];
+    let pk_seed = [0x24u8; 32];
+    let kp = wots_keygen::<HostSha256>(sk_seed_bytes, pk_seed);
+    let in_amount = 10_000_000u64;
+    let in_rho_bytes = [0xCCu8; 32];
+
+    let asset_id = mint_to_asset_id::<HostSha256>(&mint);
+    let mut p2_leaves = Vec::new();
+    for i in 0..5usize {
+        let (amt, pk, rho) = if i == target_idx {
+            (in_amount, kp.pk_hash, in_rho_bytes)
+        } else {
+            (2_000_000 * (i as u64 + 1), [i as u8 + 10; 32], [i as u8 + 50; 32])
+        };
+        shield_deposit_state(&mut pool, amt, pk, rho).unwrap();
+        let pk_fp4 = bytes32_to_fp4(&pk);
+        let rho_fp4 = bytes32_to_fp4(&rho);
+        p2_leaves.push(stark_note_commitment::<HostSha256>(
+            amt,
+            asset_id,
+            pk_fp4,
+            [rho_fp4[0], rho_fp4[1]],
+        ));
+    }
+    let p2_root = pool.p2_roots[pool.p2_current_root_index as usize];
+
+    // Extract Poseidon2 depth-20 Merkle siblings for hidden leaf #3
+    let zeros = p2_zero_hashes::<HostSha256>();
+    let mut level_nodes = p2_leaves;
+    let mut siblings = [[Fp::ZERO; 4]; P2_TREE_DEPTH];
+    let mut cur_idx = target_idx;
+    for lvl in 0..P2_TREE_DEPTH {
+        let sib_idx = cur_idx ^ 1;
+        siblings[lvl] = if sib_idx < level_nodes.len() {
+            level_nodes[sib_idx]
+        } else {
+            zeros[lvl]
+        };
+        let mut next = Vec::with_capacity((level_nodes.len() + 1) / 2);
+        let mut j = 0;
+        while j < level_nodes.len() {
+            let left = level_nodes[j];
+            let right = if j + 1 < level_nodes.len() {
+                level_nodes[j + 1]
+            } else {
+                zeros[lvl]
+            };
+            next.push(poseidon2_compress::<HostSha256>(left, right));
+            j += 2;
+        }
+        level_nodes = next;
+        cur_idx >>= 1;
+    }
+    assert_eq!(level_nodes[0], p2_root);
+
+    // 2. Seal recipient's output note with ML-KEM-768 (quantum-safe against Harvest-Now-Decrypt-Later!)
+    let recip_view = MlKemViewingKeypair::from_seed([0x77u8; 32], [0x88u8; 32]);
+    let out1_amount = 6_450_000u64;
+    let out1_pk = [Fp::new(11), Fp::new(12), Fp::new(13), Fp::new(14)];
+    let out1_rho = [Fp::new(15), Fp::new(16)];
+    let out2_amount = 0u64;
+    let out2_pk = [Fp::new(21), Fp::new(22), Fp::new(23), Fp::new(24)];
+    let out2_rho = [Fp::new(25), Fp::new(26)];
+    let withdraw_amount = 3_500_000u64;
+    let relayer_fee = 50_000u64;
+
+    let out1_comm = stark_note_commitment::<HostSha256>(out1_amount, asset_id, out1_pk, out1_rho);
+    let out2_comm = stark_note_commitment::<HostSha256>(out2_amount, asset_id, out2_pk, out2_rho);
+    let out1_bytes = pq_core::goldilocks::fp4_to_bytes32(&out1_comm);
+    let out2_bytes = pq_core::goldilocks::fp4_to_bytes32(&out2_comm);
+    let pt1 = NotePlaintext {
+        amount: out1_amount,
+        leaf_index: 5,
+        rho: [0x15u8; 32],
+        pk_seed: [0x16u8; 32],
+    };
+    let sealed1 = seal_note_with_seed(&recip_view.ek, &out1_bytes, &mint, &pt1, &[0x33u8; 32]).unwrap();
+    let sealed_hash = sealed_notes_batch_hash(&sealed1.to_bytes(), &[]);
+
+    let sk_seed_fp4 = bytes32_to_fp4(&sk_seed_bytes);
+    let p2_nf = stark_nullifier::<HostSha256>(sk_seed_fp4, target_idx as u32);
+    let nf_bytes = pq_core::goldilocks::fp4_to_bytes32(&p2_nf);
+    let root_bytes = pq_core::goldilocks::fp4_to_bytes32(&p2_root);
+
+    let spend_msg = compute_spend_message_hash::<HostSha256>(
+        &vault,
+        &root_bytes,
+        &nf_bytes,
+        &out1_bytes,
+        &out2_bytes,
+        &[0x99u8; 32],
+        withdraw_amount,
+        &sealed_hash,
+        &[0x88u8; 32],
+        relayer_fee,
+        999_999,
+    );
+
+    // 3. Sign spend_msg with WOTS+ & generate pure hash-based Depth-20 STARK proof!
+    let sig = wots_sign::<HostSha256>(&sk_seed_bytes, &pk_seed, &spend_msg);
+    let pub_in = SpendPublicInputs {
+        asset_id,
+        merkle_root: p2_root,
+        nullifier: p2_nf,
+        out1_commitment: out1_comm,
+        out2_commitment: out2_comm,
+        withdraw_amount,
+        relayer_fee,
+        spend_msg_hash: spend_msg,
+    };
+    let in_rho_fp4 = bytes32_to_fp4(&in_rho_bytes);
+    let witness = SpendWitness {
+        sk_seed: sk_seed_fp4,
+        in_pk_hash: bytes32_to_fp4(&kp.pk_hash),
+        in_rho: [in_rho_fp4[0], in_rho_fp4[1]],
+        in_amount,
+        leaf_index: target_idx as u32,
+        merkle_siblings: siblings,
+        out1_amount,
+        out1_pk_hash: out1_pk,
+        out1_rho,
+        out2_amount,
+        out2_pk_hash: out2_pk,
+        out2_rho,
+    };
+    let proof = prove_spend_stark::<HostSha256>(&pub_in, &witness).unwrap();
+
+    // 4. On-chain TXs: Upload 3 WOTS+ chunks + InitStarkBuffer + 28 VerifyStarkQuery + FinalizeStarkPrivateSpend!
+    for c in 0..WOTS_NUM_CHUNKS {
+        upload_wots_chunk_state(
+            &mut wots_buf,
+            authority,
+            pk_seed,
+            spend_msg,
+            kp.pk_hash,
+            c as u8,
+            sig.chunk_slice(c).unwrap(),
+        )
+        .unwrap();
+    }
+
+    let fri_roots: [[u8; 32]; STARK_FRI_LAYERS] = proof.fri.layer_roots.clone().try_into().unwrap();
+    init_stark_buffer_state(
+        &pool,
+        vault,
+        &mut stark_buf,
+        authority,
+        &pub_in,
+        proof.trace_root,
+        proof.quotient_root,
+        proof.ood_trace_cur,
+        proof.ood_trace_next,
+        proof.ood_quotient,
+        fri_roots,
+        proof.fri.final_value,
+        proof.fri.pow_nonce,
+    )
+    .unwrap();
+
+    // Incomplete STARK MUST be rejected before all 28 queries are verified!
+    assert_eq!(
+        finalize_stark_spend_state(&mut pool, &mut wots_buf, &mut stark_buf, &mut nf_acct, 555),
+        Err(PqRingError::StarkIncomplete)
+    );
+
+    let mut per_query_sha_calls = 0u32;
+    for q in 0..FRI_NUM_QUERIES {
+        let (trow, tpath) = &proof.trace_openings[q];
+        let (qrow, qpath) = &proof.quotient_openings[q];
+        let tsib: [[u8; 32]; LOG_LDE_LEN as usize] = tpath.clone().try_into().unwrap();
+        let qsib: [[u8; 32]; LOG_LDE_LEN as usize] = qpath.clone().try_into().unwrap();
+        let mut fpos = [Fp2::ZERO; STARK_FRI_LAYERS];
+        let mut fneg = [Fp2::ZERO; STARK_FRI_LAYERS];
+        let mut flat = [[0u8; 32]; 75];
+        let mut off = 0usize;
+        for layer in 0..STARK_FRI_LAYERS {
+            fpos[layer] = proof.fri.queries[q][layer].f_pos;
+            fneg[layer] = proof.fri.queries[q][layer].f_neg;
+            for &s in &proof.fri.queries[q][layer].siblings {
+                flat[off] = s;
+                off += 1;
+            }
+        }
+        assert_eq!(off, 75);
+        per_query_sha_calls = verify_stark_query_state(
+            &mut stark_buf,
+            authority,
+            q as u8,
+            trow,
+            &tsib,
+            qrow,
+            &qsib,
+            &fpos,
+            &fneg,
+            &flat,
+        )
+        .unwrap();
+    }
+    assert_eq!(per_query_sha_calls, 113); // Only 113 sol_sha256 calls per query (~18K CUs)!
+
+    // 5. Finalize unlinkable private spend on-chain!
+    let bal_before = pool.total_shielded_balance;
+    let new_p2_root =
+        finalize_stark_spend_state(&mut pool, &mut wots_buf, &mut stark_buf, &mut nf_acct, 555)
+            .unwrap();
+    assert_ne!(new_p2_root, p2_root);
+    assert_eq!(pool.total_shielded_balance, bal_before - (withdraw_amount + relayer_fee));
+    assert_eq!(nf_acct.spent, 1);
+
+    // 6. Recipient decrypts the quantum-safe ML-KEM-768 sealed note!
+    let opened = open_note(&recip_view.dk, &out1_bytes, &mint, &sealed1).unwrap();
+    assert_eq!(opened, pt1);
+}

@@ -233,4 +233,115 @@ theorem migration_conservation {s s' : PoolState} (m : MigrationStep s s') :
   rw [m.h_nf_next]
   exact List.mem_cons_self
 
+/-! ### Theorem 6: Goldilocks Prime Reduction Identity (`crates/pq-core/src/goldilocks.rs`) -/
+
+def GOLDILOCKS_P : Nat := 18446744069414584321 -- 2^64 - 2^32 + 1
+def GOLDILOCKS_EPSILON : Nat := 4294967295     -- 2^32 - 1
+
+/-- Certifies `GOLDILOCKS_P = 2^64 - 2^32 + 1` and `2^64 % P = 2^32 - 1`,
+    justifying the fast constant-time reduction in `goldilocks.rs::Fp::mul`. -/
+theorem goldilocks_two64_eq_epsilon :
+    GOLDILOCKS_P = 2 ^ 64 - 2 ^ 32 + 1 ∧ (2 ^ 64) % GOLDILOCKS_P = GOLDILOCKS_EPSILON := by
+  decide
+
+/-! ### Theorem 7: Unlinkable Hash-STARK + WOTS+ Spend Safety -/
+
+def STARK_ALL_QUERIES_MASK : Nat := 2 ^ 28 - 1
+
+/-- Validated unlinkable STARK private spend matching `program/src/lib.rs::finalize_stark_spend_state`. -/
+structure StarkSpendStep (s s' : PoolState) where
+  wotsAuth         : SpendAuth
+  wotsPkHash       : Digest
+  wotsMsgHash      : Digest
+  starkMsgHash     : Digest
+  starkQueriesMask : Nat
+  p2Root           : Digest
+  nf               : Digest
+  inAmount         : Nat
+  out1Amt          : Nat
+  out2Amt          : Nat
+  withdrawAmt      : Nat
+  relayerFee       : Nat
+  h_wots           : SpendAuthorized { amount := inAmount, pkHash := wotsPkHash, rho := [] } wotsAuth
+  h_stark_complete : starkQueriesMask = STARK_ALL_QUERIES_MASK
+  h_msg_bound      : wotsMsgHash = starkMsgHash
+  h_root           : p2Root ∈ s.knownRoots
+  h_fresh          : CanSpendNullifier s nf
+  h_range_in       : inAmount < 2 ^ 48
+  h_range_o1       : out1Amt < 2 ^ 48
+  h_range_o2       : out2Amt < 2 ^ 48
+  h_split          : inAmount = out1Amt + out2Amt + withdrawAmt + relayerFee
+  h_vault_enough   : withdrawAmt + relayerFee ≤ s.totalVaultBalance
+  h_bal_next       : s'.totalVaultBalance = s.totalVaultBalance - (withdrawAmt + relayerFee)
+  h_nf_next        : s'.spentNullifiers = nf :: s.spentNullifiers
+
+/-- Unlinkable STARK private spends conserve vault value identically with zero field wraparound. -/
+theorem stark_spend_value_conservation {s s' : PoolState} (step : StarkSpendStep s s') :
+    s'.totalVaultBalance + step.withdrawAmt + step.relayerFee = s.totalVaultBalance ∧
+    step.out1Amt + step.out2Amt < 2 ^ 49 := by
+  have h1 := step.h_bal_next
+  have h2 := step.h_vault_enough
+  have h3 := step.h_range_o1
+  have h4 := step.h_range_o2
+  omega
+
+/-- Unlinkable STARK private spends burn their nullifier permanently and require all 28 FRI queries
+    plus complete 3-chunk WOTS+ authorization (no classical Ed25519 bypass). -/
+theorem stark_spend_complete_and_no_replay {s s' : PoolState} (step : StarkSpendStep s s') :
+    ¬ CanSpendNullifier s' step.nf ∧
+    step.starkQueriesMask = STARK_ALL_QUERIES_MASK ∧
+    ∃ pkSeed, step.wotsAuth = SpendAuth.wotsPlus pkSeed step.wotsPkHash 7 := by
+  refine ⟨?_, step.h_stark_complete, ?_⟩
+  · apply no_double_spend
+    rw [step.h_nf_next]
+    exact List.mem_cons_self
+  · cases hauth : step.wotsAuth with
+    | classicalEd25519 sig =>
+        have h := step.h_wots
+        rw [hauth] at h
+        exact False.elim h
+    | wotsPlus seed rec mask =>
+        have h := step.h_wots
+        rw [hauth] at h
+        rcases h with ⟨hmask, _, hrec⟩
+        subst hmask
+        subst hrec
+        exact ⟨seed, rfl⟩
+
+/-! ### Theorem 8: Grand Inductive Trace Safety Across Interleaved Pool Operations -/
+
+/-- One valid protocol transition on `PqPrivacyRingPool`. -/
+inductive PoolTransition : PoolState → PoolState → Prop
+  | deposit {s s' : PoolState} (amt : Nat) (h_bal : s'.totalVaultBalance = s.totalVaultBalance + amt)
+      (h_nf : s'.spentNullifiers = s.spentNullifiers) : PoolTransition s s'
+  | directSpend {s s' : PoolState} (step : SpendStep s s') : PoolTransition s s'
+  | starkSpend {s s' : PoolState} (step : StarkSpendStep s s') : PoolTransition s s'
+  | migrate {s s' : PoolState} (step : MigrationStep s s') : PoolTransition s s'
+
+/-- Multi-step execution trace over arbitrarily many interleaved pool transactions. -/
+inductive PoolTrace : PoolState → PoolState → Prop
+  | refl (s : PoolState) : PoolTrace s s
+  | step {s1 s2 s3 : PoolState} : PoolTransition s1 s2 → PoolTrace s2 s3 → PoolTrace s1 s3
+
+/-- **Grand Inductive Trace Theorem (`trace_nullifier_permanence`)**:
+    Over ANY arbitrarily long interleaved sequence of deposits, direct WOTS+ spends, unlinkable
+    hash-STARK private spends, and classical-to-PQ migrations, once any nullifier `nf` is burned,
+    it remains burned forever and can NEVER be spent again in any future state `s_final`. -/
+theorem trace_nullifier_permanence {s0 sf : PoolState} (tr : PoolTrace s0 sf)
+    (nf : Digest) (h_spent : nf ∈ s0.spentNullifiers) :
+    ¬ CanSpendNullifier sf nf := by
+  induction tr with
+  | refl s => exact no_double_spend s nf h_spent
+  | @step s1 s2 s3 htrans _ ih =>
+      apply ih
+      cases htrans with
+      | deposit _ _ h_nf =>
+          rw [h_nf]; exact h_spent
+      | directSpend st =>
+          rw [st.h_nf_next]; exact List.mem_cons_of_mem _ h_spent
+      | starkSpend st =>
+          rw [st.h_nf_next]; exact List.mem_cons_of_mem _ h_spent
+      | migrate st =>
+          rw [st.h_nf_next]; exact List.mem_cons_of_mem _ h_spent
+
 end PqPrivacyRings

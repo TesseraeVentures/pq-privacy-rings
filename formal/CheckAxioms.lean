@@ -9,3 +9,7 @@ import PqPrivacyRings
 #print axioms PqPrivacyRings.wots_checksum_strictly_decreases
 #print axioms PqPrivacyRings.wots_checksum_fits_3_nibbles
 #print axioms PqPrivacyRings.migration_conservation
+#print axioms PqPrivacyRings.goldilocks_two64_eq_epsilon
+#print axioms PqPrivacyRings.stark_spend_value_conservation
+#print axioms PqPrivacyRings.stark_spend_complete_and_no_replay
+#print axioms PqPrivacyRings.trace_nullifier_permanence

@@ -144,3 +144,143 @@ fn pure_hash_fri_proves_low_degree_and_rejects_high_degree_or_tamper() {
         Err(FriError::FinalPolyMismatch)
     );
 }
+
+#[test]
+fn spend_stark_proves_depth20_unlinkable_membership_and_rejects_forgery() {
+    use pq_core::p2_tree::{p2_zero_hashes, Poseidon2MerkleTree, P2_TREE_DEPTH};
+    use pq_core::poseidon2::poseidon2_compress;
+    use pq_core::spend_stark::{
+        mint_to_asset_id, prove_spend_stark, stark_note_commitment, stark_nullifier,
+        verify_spend_stark, SpendPublicInputs, SpendWitness, StarkError,
+    };
+    use std::time::Instant;
+
+    let mint = [0xABu8; 32];
+    let asset_id = mint_to_asset_id::<HostSha256>(&mint);
+    let mut tree = Poseidon2MerkleTree::new::<HostSha256>();
+    let zeros = p2_zero_hashes::<HostSha256>();
+
+    // Populate 11 shielded notes; we will unlinkably spend leaf #7!
+    let target_idx = 7usize;
+    let sk_seed = [Fp::new(0x1111), Fp::new(0x2222), Fp::new(0x3333), Fp::new(0x4444)];
+    let in_pk = [Fp::new(0xAAAA), Fp::new(0xBBBB), Fp::new(0xCCCC), Fp::new(0xDDDD)];
+    let in_rho = [Fp::new(0x5555), Fp::new(0x6666)];
+    let in_amount = 10_000_000u64;
+
+    let mut leaves = Vec::new();
+    for i in 0..11usize {
+        let c = if i == target_idx {
+            stark_note_commitment::<HostSha256>(in_amount, asset_id, in_pk, in_rho)
+        } else {
+            stark_note_commitment::<HostSha256>(
+                1_000_000 * (i as u64 + 1),
+                asset_id,
+                [Fp::new(i as u64); 4],
+                [Fp::new(i as u64 + 99); 2],
+            )
+        };
+        let (idx, _) = tree.insert::<HostSha256>(c).unwrap();
+        assert_eq!(idx as usize, i);
+        leaves.push(c);
+    }
+    let root = tree.current_root();
+
+    // Extract depth-20 siblings for leaf #7
+    let mut level_nodes = leaves.clone();
+    let mut siblings = [[Fp::ZERO; 4]; P2_TREE_DEPTH];
+    let mut cur_idx = target_idx;
+    for lvl in 0..P2_TREE_DEPTH {
+        let sib_idx = cur_idx ^ 1;
+        siblings[lvl] = if sib_idx < level_nodes.len() {
+            level_nodes[sib_idx]
+        } else {
+            zeros[lvl]
+        };
+        let mut next = Vec::with_capacity((level_nodes.len() + 1) / 2);
+        let mut j = 0;
+        while j < level_nodes.len() {
+            let left = level_nodes[j];
+            let right = if j + 1 < level_nodes.len() {
+                level_nodes[j + 1]
+            } else {
+                zeros[lvl]
+            };
+            next.push(poseidon2_compress::<HostSha256>(left, right));
+            j += 2;
+        }
+        level_nodes = next;
+        cur_idx >>= 1;
+    }
+    assert_eq!(level_nodes[0], root);
+
+    let out1_amount = 4_000_000u64;
+    let out1_pk = [Fp::new(11), Fp::new(12), Fp::new(13), Fp::new(14)];
+    let out1_rho = [Fp::new(15), Fp::new(16)];
+    let out2_amount = 2_450_000u64;
+    let out2_pk = [Fp::new(21), Fp::new(22), Fp::new(23), Fp::new(24)];
+    let out2_rho = [Fp::new(25), Fp::new(26)];
+    let withdraw_amount = 3_500_000u64;
+    let relayer_fee = 50_000u64;
+
+    let pub_in = SpendPublicInputs {
+        asset_id,
+        merkle_root: root,
+        nullifier: stark_nullifier::<HostSha256>(sk_seed, target_idx as u32),
+        out1_commitment: stark_note_commitment::<HostSha256>(out1_amount, asset_id, out1_pk, out1_rho),
+        out2_commitment: stark_note_commitment::<HostSha256>(out2_amount, asset_id, out2_pk, out2_rho),
+        withdraw_amount,
+        relayer_fee,
+        spend_msg_hash: [0x7Eu8; 32],
+    };
+    let witness = SpendWitness {
+        sk_seed,
+        in_pk_hash: in_pk,
+        in_rho,
+        in_amount,
+        leaf_index: target_idx as u32,
+        merkle_siblings: siblings,
+        out1_amount,
+        out1_pk_hash: out1_pk,
+        out1_rho,
+        out2_amount,
+        out2_pk_hash: out2_pk,
+        out2_rho,
+    };
+
+    let t_prove = Instant::now();
+    let proof = prove_spend_stark::<HostSha256>(&pub_in, &witness)
+        .expect("valid depth-20 spend STARK must prove");
+    let prove_ms = t_prove.elapsed().as_millis();
+
+    let t_verify = Instant::now();
+    let sha256_calls = verify_spend_stark::<HostSha256>(&pub_in, &proof)
+        .expect("valid depth-20 spend STARK must verify");
+    let verify_ms = t_verify.elapsed().as_millis();
+    println!(
+        "DEPTH-20 HASH-STARK VERIFIED! prove={}ms verify={}ms verifier_sha256_calls={}",
+        prove_ms, verify_ms, sha256_calls
+    );
+
+    // Negative 1: tampered spend_msg_hash (malleated recipient / WOTS+ binding) MUST fail!
+    let mut bad_pub = pub_in.clone();
+    bad_pub.spend_msg_hash[0] ^= 0x01;
+    assert!(verify_spend_stark::<HostSha256>(&bad_pub, &proof).is_err());
+
+    // Negative 2: wrong Merkle root MUST fail!
+    let mut bad_root = pub_in.clone();
+    bad_root.merkle_root[0] = bad_root.merkle_root[0].add(Fp::ONE);
+    assert!(verify_spend_stark::<HostSha256>(&bad_root, &proof).is_err());
+
+    // Negative 3: tampered OOD trace evaluation MUST fail!
+    let mut bad_proof = proof.clone();
+    bad_proof.ood_trace_cur[0].c0 = bad_proof.ood_trace_cur[0].c0.add(Fp::ONE);
+    assert!(verify_spend_stark::<HostSha256>(&pub_in, &bad_proof).is_err());
+
+    // Negative 4: inflation witness (out1 + out2 + withdraw + fee != in_amount) MUST fail!
+    let mut bad_w = witness.clone();
+    bad_w.out1_amount += 1;
+    assert_eq!(
+        prove_spend_stark::<HostSha256>(&pub_in, &bad_w).unwrap_err(),
+        StarkError::InvalidWitness
+    );
+}

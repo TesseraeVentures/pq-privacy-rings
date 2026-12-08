@@ -8,6 +8,8 @@
 
 pub mod fri;
 pub mod goldilocks;
+pub mod p2_tree;
 pub mod poseidon2;
 #[cfg(feature = "std")]
 pub mod seal;
+pub mod spend_stark;
