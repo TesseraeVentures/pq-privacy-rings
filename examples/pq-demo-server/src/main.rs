@@ -190,6 +190,16 @@ fn handle_request(mut stream: TcpStream, state: Arc<Mutex<DemoState>>, ui_path: 
             Ok(html) => send_response(&mut stream, "200 OK", "text/html; charset=utf-8", &html),
             Err(_) => send_response(&mut stream, "404 Not Found", "text/plain", b"ui/index.html not found"),
         },
+        ("GET", "/assets/whether-logo.png") => {
+            let logo_path = ui_path
+                .parent()
+                .map(|p| p.join("assets/whether-logo.png"))
+                .unwrap_or_else(|| PathBuf::from("ui/assets/whether-logo.png"));
+            match fs::read(&logo_path) {
+                Ok(png) => send_response(&mut stream, "200 OK", "image/png", &png),
+                Err(_) => send_response(&mut stream, "404 Not Found", "text/plain", b"logo not found"),
+            }
+        }
         ("GET", "/api/state") => {
             let st = state.lock().unwrap();
             let p2_root = fp4_to_bytes32(&st.pool.p2_roots[st.pool.p2_current_root_index as usize]);
