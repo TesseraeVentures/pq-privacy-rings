@@ -1,0 +1,18 @@
+[package]
+name = "pq-demo-server"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license = "MIT OR Apache-2.0"
+description = "Zero-dependency local Rust HTTP server powering the interactive PQ Privacy Rings playground with real WOTS+, ML-KEM-768, Depth-20 Hash-STARK, and Pinocchio verification."
+
+[dependencies]
+pq-wots-ref = { path = "../../crates/wots-ref" }
+pq-core = { path = "../../crates/pq-core" }
+pq-migration = { path = "../../crates/pq-migration" }
+pq-privacy-rings-program = { path = "../../program" }
+hex = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

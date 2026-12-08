@@ -153,8 +153,14 @@ fn end_to_end_unlinkable_stark_plus_wots_plus_mlkem_private_spend() {
         },
     };
     use pq_privacy_rings_program::{
-        finalize_stark_spend_state, init_stark_buffer_state, verify_stark_query_state,
+        finalize_stark_spend_state, upload_stark_header_chunk_state,
+        upload_stark_query_chunk_state,
         state::StarkVerificationBuffer,
+        wire::{
+            encode_stark_header, encode_stark_query, STARK_HEADER_CHUNKS,
+            STARK_HEADER_CHUNK_BYTES, STARK_QUERY_BYTES, STARK_QUERY_CHUNKS,
+            STARK_QUERY_CHUNK_BYTES,
+        },
     };
 
     let mut pool = Box::new(unsafe { core::mem::zeroed::<PqPrivacyRingPool>() });
@@ -311,22 +317,31 @@ fn end_to_end_unlinkable_stark_plus_wots_plus_mlkem_private_spend() {
     }
 
     let fri_roots: [[u8; 32]; STARK_FRI_LAYERS] = proof.fri.layer_roots.clone().try_into().unwrap();
-    init_stark_buffer_state(
-        &pool,
-        vault,
-        &mut stark_buf,
-        authority,
+    let header_bytes = encode_stark_header(
         &pub_in,
-        proof.trace_root,
-        proof.quotient_root,
-        proof.ood_trace_cur,
-        proof.ood_trace_next,
-        proof.ood_quotient,
-        fri_roots,
+        &proof.trace_root,
+        &proof.quotient_root,
+        &proof.ood_trace_cur,
+        &proof.ood_trace_next,
+        &proof.ood_quotient,
+        &fri_roots,
         proof.fri.final_value,
         proof.fri.pow_nonce,
-    )
-    .unwrap();
+    );
+    // Upload STARK header in 2 MTU-safe chunks of 656 bytes each!
+    for c in 0..STARK_HEADER_CHUNKS {
+        let off = c * STARK_HEADER_CHUNK_BYTES;
+        let verified_now = upload_stark_header_chunk_state(
+            &pool,
+            vault,
+            &mut stark_buf,
+            authority,
+            c as u8,
+            &header_bytes[off..off + STARK_HEADER_CHUNK_BYTES],
+        )
+        .unwrap();
+        assert_eq!(verified_now, c == STARK_HEADER_CHUNKS - 1);
+    }
 
     // Incomplete STARK MUST be rejected before all 28 queries are verified!
     assert_eq!(
@@ -353,19 +368,25 @@ fn end_to_end_unlinkable_stark_plus_wots_plus_mlkem_private_spend() {
             }
         }
         assert_eq!(off, 75);
-        per_query_sha_calls = verify_stark_query_state(
-            &mut stark_buf,
-            authority,
-            q as u8,
-            trow,
-            &tsib,
-            qrow,
-            &qsib,
-            &fpos,
-            &fneg,
-            &flat,
-        )
-        .unwrap();
+        let q_bytes = encode_stark_query(trow, &tsib, qrow, &qsib, &fpos, &fneg, &flat);
+        // Upload query `q` in 5 MTU-safe chunks (<= 768 bytes each)!
+        for c in 0..STARK_QUERY_CHUNKS {
+            let co = c * STARK_QUERY_CHUNK_BYTES;
+            let len = (STARK_QUERY_BYTES - co).min(STARK_QUERY_CHUNK_BYTES);
+            let res = upload_stark_query_chunk_state(
+                &mut stark_buf,
+                authority,
+                q as u8,
+                c as u8,
+                &q_bytes[co..co + len],
+            )
+            .unwrap();
+            if c == STARK_QUERY_CHUNKS - 1 {
+                per_query_sha_calls = res.expect("final chunk triggers on-chain FRI query verify");
+            } else {
+                assert!(res.is_none());
+            }
+        }
     }
     assert_eq!(per_query_sha_calls, 113); // Only 113 sol_sha256 calls per query (~18K CUs)!
 

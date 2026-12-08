@@ -275,6 +275,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "pq-demo-server"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "pq-core",
+ "pq-migration",
+ "pq-privacy-rings-program",
+ "pq-wots-ref",
+ "rand",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "pq-migration"
 version = "0.1.0"
 dependencies = [

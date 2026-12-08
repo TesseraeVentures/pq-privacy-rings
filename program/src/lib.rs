@@ -15,6 +15,7 @@
 
 pub mod sha256;
 pub mod state;
+pub mod wire;
 
 use pinocchio::{error::ProgramError, AccountView, Address, ProgramResult};
 use pq_core::{
@@ -23,8 +24,8 @@ use pq_core::{
     poseidon2::poseidon2_compress,
     spend_stark::{
         mint_to_asset_id, stark_note_commitment, verify_stark_header_nostd,
-        verify_stark_single_query_nostd, SpendPublicInputs, LOG_LDE_LEN, NUM_TRACE_COLS,
-        QUOTIENT_CHUNKS, STARK_FRI_LAYERS,
+        verify_stark_query_bytes_nostd, verify_stark_single_query_nostd, SpendPublicInputs,
+        LOG_LDE_LEN, NUM_TRACE_COLS, QUOTIENT_CHUNKS, STARK_FRI_LAYERS,
     },
 };
 use pq_wots_ref::{
@@ -412,9 +413,163 @@ pub fn init_stark_buffer_state(
     stark_buf.relayer_fee = pub_in.relayer_fee;
     stark_buf.spend_msg_hash = pub_in.spend_msg_hash;
     stark_buf.verified_queries_mask = 0;
+    stark_buf.header_chunks_mask = StarkVerificationBuffer::ALL_HEADER_CHUNKS_MASK;
+    stark_buf.header_verified = 1;
+    stark_buf.active_query_idx = 0xFF;
+    stark_buf.query_chunks_mask = 0;
     stark_buf.finalized = 0;
     stark_buf.header = header;
     Ok(())
+}
+
+/// Zero-copy `#[inline(never)]` header finalizer keeping Solana sBPF stack frame `< 2KB`.
+#[inline(never)]
+fn finalize_stark_header_from_staging(
+    pool: &PqPrivacyRingPool,
+    pool_addr: [u8; 32],
+    stark_buf: &mut StarkVerificationBuffer,
+    owner: [u8; 32],
+) -> Result<(), PqRingError> {
+    let raw = &stark_buf.header_staging;
+    let mut off = 0usize;
+    let pub_in = SpendPublicInputs {
+        asset_id: wire::read_fp(raw, &mut off).ok_or(PqRingError::StarkHeaderInvalid)?,
+        merkle_root: wire::read_fp4(raw, &mut off).ok_or(PqRingError::StarkHeaderInvalid)?,
+        nullifier: wire::read_fp4(raw, &mut off).ok_or(PqRingError::StarkHeaderInvalid)?,
+        out1_commitment: wire::read_fp4(raw, &mut off).ok_or(PqRingError::StarkHeaderInvalid)?,
+        out2_commitment: wire::read_fp4(raw, &mut off).ok_or(PqRingError::StarkHeaderInvalid)?,
+        withdraw_amount: wire::read_u64(raw, &mut off).ok_or(PqRingError::StarkHeaderInvalid)?,
+        relayer_fee: wire::read_u64(raw, &mut off).ok_or(PqRingError::StarkHeaderInvalid)?,
+        spend_msg_hash: wire::read_32(raw, &mut off).ok_or(PqRingError::StarkHeaderInvalid)?,
+    };
+    let trace_root = wire::read_32(raw, &mut off).ok_or(PqRingError::StarkHeaderInvalid)?;
+    let quotient_root = wire::read_32(raw, &mut off).ok_or(PqRingError::StarkHeaderInvalid)?;
+    let mut ood_trace_cur = [Fp2::ZERO; NUM_TRACE_COLS];
+    let mut i = 0;
+    while i < NUM_TRACE_COLS {
+        ood_trace_cur[i] = wire::read_fp2(raw, &mut off).ok_or(PqRingError::StarkHeaderInvalid)?;
+        i += 1;
+    }
+    let mut ood_trace_next = [Fp2::ZERO; NUM_TRACE_COLS];
+    i = 0;
+    while i < NUM_TRACE_COLS {
+        ood_trace_next[i] = wire::read_fp2(raw, &mut off).ok_or(PqRingError::StarkHeaderInvalid)?;
+        i += 1;
+    }
+    let mut ood_quotient = [Fp2::ZERO; QUOTIENT_CHUNKS];
+    i = 0;
+    while i < QUOTIENT_CHUNKS {
+        ood_quotient[i] = wire::read_fp2(raw, &mut off).ok_or(PqRingError::StarkHeaderInvalid)?;
+        i += 1;
+    }
+    let mut fri_layer_roots = [[0u8; 32]; STARK_FRI_LAYERS];
+    i = 0;
+    while i < STARK_FRI_LAYERS {
+        fri_layer_roots[i] = wire::read_32(raw, &mut off).ok_or(PqRingError::StarkHeaderInvalid)?;
+        i += 1;
+    }
+    let fri_final_value = wire::read_fp2(raw, &mut off).ok_or(PqRingError::StarkHeaderInvalid)?;
+    let pow_nonce = wire::read_u64(raw, &mut off).ok_or(PqRingError::StarkHeaderInvalid)?;
+    init_stark_buffer_state(
+        pool,
+        pool_addr,
+        stark_buf,
+        owner,
+        &pub_in,
+        trace_root,
+        quotient_root,
+        ood_trace_cur,
+        ood_trace_next,
+        ood_quotient,
+        fri_layer_roots,
+        fri_final_value,
+        pow_nonce,
+    )
+}
+
+/// Tag 6 MTU-safe chunked header upload (`chunk_idx in 0..=1`, `656` bytes each).
+/// On completion of both chunks (`0b11`), automatically decodes & runs `verify_stark_header_nostd`.
+pub fn upload_stark_header_chunk_state(
+    pool: &PqPrivacyRingPool,
+    pool_addr: [u8; 32],
+    stark_buf: &mut StarkVerificationBuffer,
+    owner: [u8; 32],
+    chunk_idx: u8,
+    chunk_bytes: &[u8],
+) -> Result<bool, PqRingError> {
+    if (chunk_idx as usize) >= wire::STARK_HEADER_CHUNKS
+        || chunk_bytes.len() != wire::STARK_HEADER_CHUNK_BYTES
+    {
+        return Err(PqRingError::StarkHeaderInvalid);
+    }
+    if stark_buf.discriminator != DISC_STARK_BUF {
+        stark_buf.discriminator = DISC_STARK_BUF;
+        stark_buf.owner = owner;
+        stark_buf.pool = pool_addr;
+        stark_buf.header_chunks_mask = 0;
+        stark_buf.header_verified = 0;
+        stark_buf.verified_queries_mask = 0;
+        stark_buf.active_query_idx = 0xFF;
+        stark_buf.query_chunks_mask = 0;
+        stark_buf.finalized = 0;
+    } else if !ct_eq_32(&stark_buf.owner, &owner) || !ct_eq_32(&stark_buf.pool, &pool_addr) {
+        return Err(PqRingError::Unauthorized);
+    }
+
+    let off = (chunk_idx as usize) * wire::STARK_HEADER_CHUNK_BYTES;
+    stark_buf.header_staging[off..off + chunk_bytes.len()].copy_from_slice(chunk_bytes);
+    stark_buf.header_chunks_mask |= 1u8 << chunk_idx;
+
+    if stark_buf.header_chunks_mask == StarkVerificationBuffer::ALL_HEADER_CHUNKS_MASK {
+        finalize_stark_header_from_staging(pool, pool_addr, stark_buf, owner)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Tag 7 MTU-safe chunked query upload (`query_idx in 0..28`, `chunk_idx in 0..5`, `<= 768` bytes).
+/// On completion of all 5 chunks (`0b11111`), verifies directly from `stark_buf.query_staging` (zero-copy!).
+pub fn upload_stark_query_chunk_state(
+    stark_buf: &mut StarkVerificationBuffer,
+    owner: [u8; 32],
+    query_idx: u8,
+    chunk_idx: u8,
+    chunk_bytes: &[u8],
+) -> Result<Option<u32>, PqRingError> {
+    if stark_buf.discriminator != DISC_STARK_BUF || stark_buf.header_verified != 1 {
+        return Err(PqRingError::NotInitialized);
+    }
+    if !ct_eq_32(&stark_buf.owner, &owner) {
+        return Err(PqRingError::Unauthorized);
+    }
+    if (chunk_idx as usize) >= wire::STARK_QUERY_CHUNKS {
+        return Err(PqRingError::StarkQueryInvalid);
+    }
+    let off = (chunk_idx as usize) * wire::STARK_QUERY_CHUNK_BYTES;
+    let expected_len = (wire::STARK_QUERY_BYTES - off).min(wire::STARK_QUERY_CHUNK_BYTES);
+    if chunk_bytes.len() != expected_len {
+        return Err(PqRingError::StarkQueryInvalid);
+    }
+    if stark_buf.active_query_idx != query_idx {
+        stark_buf.active_query_idx = query_idx;
+        stark_buf.query_chunks_mask = 0;
+    }
+    stark_buf.query_staging[off..off + expected_len].copy_from_slice(chunk_bytes);
+    stark_buf.query_chunks_mask |= 1u8 << chunk_idx;
+
+    if stark_buf.query_chunks_mask == StarkVerificationBuffer::ALL_QUERY_CHUNKS_MASK {
+        let sha_calls = verify_stark_query_bytes_nostd::<SolanaSha256>(
+            &stark_buf.header,
+            query_idx as usize,
+            &stark_buf.query_staging,
+        )
+        .map_err(|_| PqRingError::StarkQueryInvalid)?;
+        stark_buf.verified_queries_mask |= 1u32 << (query_idx as u32);
+        stark_buf.query_chunks_mask = 0;
+        stark_buf.active_query_idx = 0xFF;
+        return Ok(Some(sha_calls));
+    }
+    Ok(None)
 }
 
 /// Tag 7 (`VerifyStarkQuery`): Verify ONE of the 28 FRI queries on-chain via `sol_sha256`.
@@ -582,10 +737,15 @@ pub fn process_instruction(
             Ok(())
         }
         1 => {
-            if accounts.len() < 2 || rest.len() != 72 {
+            // PqShieldDeposit: [pool(w), depositor(s), vault?(w), system_program?] |
+            // data: [amount(8) || pk_hash(32) || rho(32)]
+            let [_pool_acct, depositor, ..] = accounts else {
+                return Err(PqRingError::InvalidInstruction.into());
+            };
+            if rest.len() != 72 {
                 return Err(PqRingError::InvalidInstruction.into());
             }
-            if !accounts[1].is_signer() {
+            if !depositor.is_signer() {
                 return Err(PqRingError::Unauthorized.into());
             }
             let mut amt = [0u8; 8];
@@ -594,10 +754,20 @@ pub fn process_instruction(
             amt.copy_from_slice(&rest[0..8]);
             pk_hash.copy_from_slice(&rest[8..40]);
             rho.copy_from_slice(&rest[40..72]);
+            let amount = u64::from_le_bytes(amt);
+            // If native SOL vault & System Program accounts are passed, execute real lamport deposit CPI!
+            if accounts.len() >= 4 {
+                pinocchio_system::instructions::Transfer {
+                    from: &accounts[1],
+                    to: &accounts[2],
+                    lamports: amount,
+                }
+                .invoke()?;
+            }
             let mut pool_data = accounts[0].try_borrow_mut()?;
             let pool = PqPrivacyRingPool::from_bytes_mut(&mut pool_data)
                 .ok_or(PqRingError::AccountTooSmall)?;
-            shield_deposit_state(pool, u64::from_le_bytes(amt), pk_hash, rho)?;
+            shield_deposit_state(pool, amount, pk_hash, rho)?;
             Ok(())
         }
         2 => {
@@ -641,6 +811,65 @@ pub fn process_instruction(
                 expected_pk_hash,
                 chunk_idx,
                 &chains[..expected_chains],
+            )?;
+            Ok(())
+        }
+        3 => {
+            // FinalizeWotsSpend: [pool(w), wots_buf(w), nf_acct(w), recipient?(w), relayer?(w)] |
+            // data: 884 bytes (fits under Solana 1,232B legacy MTU!)
+            let [pool_acct, wots_acct, nf_acct, ..] = accounts else {
+                return Err(PqRingError::InvalidInstruction.into());
+            };
+            let mut off = 0usize;
+            let root = wire::read_32(rest, &mut off).ok_or(PqRingError::InvalidInstruction)?;
+            let nullifier = wire::read_32(rest, &mut off).ok_or(PqRingError::InvalidInstruction)?;
+            let spent_slot = wire::read_u64(rest, &mut off).ok_or(PqRingError::InvalidInstruction)?;
+            let in_amount = wire::read_u64(rest, &mut off).ok_or(PqRingError::InvalidInstruction)?;
+            let in_rho = wire::read_32(rest, &mut off).ok_or(PqRingError::InvalidInstruction)?;
+            let leaf_index = wire::read_u32(rest, &mut off).ok_or(PqRingError::InvalidInstruction)?;
+            let mut siblings = [[0u8; 32]; TREE_DEPTH];
+            let mut i = 0;
+            while i < TREE_DEPTH {
+                siblings[i] = wire::read_32(rest, &mut off).ok_or(PqRingError::InvalidInstruction)?;
+                i += 1;
+            }
+            let out1_amount = wire::read_u64(rest, &mut off).ok_or(PqRingError::InvalidInstruction)?;
+            let out1_pk = wire::read_32(rest, &mut off).ok_or(PqRingError::InvalidInstruction)?;
+            let out1_rho = wire::read_32(rest, &mut off).ok_or(PqRingError::InvalidInstruction)?;
+            let out2_amount = wire::read_u64(rest, &mut off).ok_or(PqRingError::InvalidInstruction)?;
+            let out2_pk = wire::read_32(rest, &mut off).ok_or(PqRingError::InvalidInstruction)?;
+            let out2_rho = wire::read_32(rest, &mut off).ok_or(PqRingError::InvalidInstruction)?;
+            let withdraw_amount = wire::read_u64(rest, &mut off).ok_or(PqRingError::InvalidInstruction)?;
+            let relayer_fee = wire::read_u64(rest, &mut off).ok_or(PqRingError::InvalidInstruction)?;
+
+            let mut pool_data = pool_acct.try_borrow_mut()?;
+            let mut wots_data = wots_acct.try_borrow_mut()?;
+            let mut nf_data = nf_acct.try_borrow_mut()?;
+            let pool = PqPrivacyRingPool::from_bytes_mut(&mut pool_data)
+                .ok_or(PqRingError::AccountTooSmall)?;
+            let wots = WotsVerificationBuffer::from_bytes_mut(&mut wots_data)
+                .ok_or(PqRingError::AccountTooSmall)?;
+            let nf = SpentNullifier::from_bytes_mut(&mut nf_data)
+                .ok_or(PqRingError::AccountTooSmall)?;
+            finalize_wots_spend_state(
+                pool,
+                wots,
+                nf,
+                root,
+                nullifier,
+                spent_slot,
+                in_amount,
+                in_rho,
+                leaf_index,
+                &siblings,
+                out1_amount,
+                out1_pk,
+                out1_rho,
+                out2_amount,
+                out2_pk,
+                out2_rho,
+                withdraw_amount,
+                relayer_fee,
             )?;
             Ok(())
         }
@@ -706,6 +935,42 @@ pub fn process_instruction(
                 u64::from_le_bytes(tl),
                 pokos,
             )?;
+            Ok(())
+        }
+        6 => {
+            // UploadStarkHeaderChunk: [pool, stark_buf(w), owner(s)] | data: [chunk_idx(1) || 656B]
+            let [pool_acct, stark_acct, owner_acct, ..] = accounts else {
+                return Err(PqRingError::InvalidInstruction.into());
+            };
+            if !owner_acct.is_signer() || rest.is_empty() {
+                return Err(PqRingError::Unauthorized.into());
+            }
+            let pool_addr = *pool_acct.address().as_array();
+            let owner = *owner_acct.address().as_array();
+            let pool_data = pool_acct.try_borrow()?;
+            if pool_data.len() < PqPrivacyRingPool::LEN {
+                return Err(PqRingError::AccountTooSmall.into());
+            }
+            let pool = unsafe { &*(pool_data.as_ptr() as *const PqPrivacyRingPool) };
+            let mut stark_data = stark_acct.try_borrow_mut()?;
+            let stark_buf = StarkVerificationBuffer::from_bytes_mut(&mut stark_data)
+                .ok_or(PqRingError::AccountTooSmall)?;
+            upload_stark_header_chunk_state(pool, pool_addr, stark_buf, owner, rest[0], &rest[1..])?;
+            Ok(())
+        }
+        7 => {
+            // UploadStarkQueryChunk: [stark_buf(w), owner(s)] | data: [query_idx(1) || chunk_idx(1) || <=768B]
+            let [stark_acct, owner_acct, ..] = accounts else {
+                return Err(PqRingError::InvalidInstruction.into());
+            };
+            if !owner_acct.is_signer() || rest.len() < 2 {
+                return Err(PqRingError::Unauthorized.into());
+            }
+            let owner = *owner_acct.address().as_array();
+            let mut stark_data = stark_acct.try_borrow_mut()?;
+            let stark_buf = StarkVerificationBuffer::from_bytes_mut(&mut stark_data)
+                .ok_or(PqRingError::AccountTooSmall)?;
+            upload_stark_query_chunk_state(stark_buf, owner, rest[0], rest[1], &rest[2..])?;
             Ok(())
         }
         8 => {

@@ -1318,3 +1318,176 @@ pub fn verify_stark_single_query_nostd<H: Sha256Backend>(
 
     Ok(sha_calls)
 }
+
+/// Zero-copy `no_std` single-query verifier reading directly from a raw `3,760`-byte wire slice
+/// (keeps Solana sBPF stack frame strictly `< 1,024` bytes, well under the 4,096B hard limit!).
+pub fn verify_stark_query_bytes_nostd<H: Sha256Backend>(
+    hdr: &VerifiedStarkHeader,
+    query_idx: usize,
+    raw: &[u8; 3760],
+) -> Result<u32, StarkError> {
+    if query_idx >= FRI_NUM_QUERIES {
+        return Err(StarkError::InvalidProofStructure);
+    }
+    #[inline]
+    fn fp_at(b: &[u8], off: usize) -> Fp {
+        let mut x = [0u8; 8];
+        x.copy_from_slice(&b[off..off + 8]);
+        Fp::new(u64::from_le_bytes(x))
+    }
+    #[inline]
+    fn fp2_at(b: &[u8], off: usize) -> Fp2 {
+        Fp2::new(fp_at(b, off), fp_at(b, off + 8))
+    }
+    #[inline]
+    fn hash_at(b: &[u8], off: usize) -> [u8; 32] {
+        let mut x = [0u8; 32];
+        x.copy_from_slice(&b[off..off + 32]);
+        x
+    }
+    #[inline]
+    fn verify_path_raw<H: Sha256Backend>(
+        leaf_digest: [u8; 32],
+        mut idx: usize,
+        raw: &[u8],
+        sib_base: usize,
+        depth: usize,
+        expected_root: &[u8; 32],
+    ) -> bool {
+        let mut cur = leaf_digest;
+        let mut i = 0;
+        while i < depth {
+            let sib = hash_at(raw, sib_base + i * 32);
+            cur = if (idx & 1) == 0 {
+                crate::fri::hash_fri_node::<H>(&cur, &sib)
+            } else {
+                crate::fri::hash_fri_node::<H>(&sib, &cur)
+            };
+            idx >>= 1;
+            i += 1;
+        }
+        pq_wots_ref::hash::ct_eq_32(&cur, expected_root)
+    }
+
+    // Offsets inside the 3,760-byte wire query layout:
+    const OFF_TROW: usize = 0; // 19 * 8 = 152
+    const OFF_TSIB: usize = 152; // 13 * 32 = 416
+    const OFF_QROW: usize = 568; // 7 * 8 = 56
+    const OFF_QSIB: usize = 624; // 13 * 32 = 416
+    const OFF_FPOS: usize = 1040; // 10 * 16 = 160
+    const OFF_FNEG: usize = 1200; // 10 * 16 = 160
+    const OFF_FSIB: usize = 1360; // 75 * 32 = 2400
+
+    let pos0 = hdr.query_positions[query_idx] as usize;
+    let mut sha_calls = 0u32;
+
+    // 1. Verify trace row & quotient row SHA-256 Merkle paths directly from `raw`
+    let t_leaf = H::hashv(&[b"PQ_STARK_TR_V1", &raw[OFF_TROW..OFF_TROW + NUM_TRACE_COLS * 8]]);
+    sha_calls += 1 + LOG_LDE_LEN;
+    if !verify_path_raw::<H>(t_leaf, pos0, raw, OFF_TSIB, LOG_LDE_LEN as usize, &hdr.trace_root) {
+        return Err(StarkError::InvalidTraceMerklePath);
+    }
+
+    let q_leaf = H::hashv(&[b"PQ_STARK_Q_V1", &raw[OFF_QROW..OFF_QROW + QUOTIENT_CHUNKS * 8]]);
+    sha_calls += 1 + LOG_LDE_LEN;
+    if !verify_path_raw::<H>(q_leaf, pos0, raw, OFF_QSIB, LOG_LDE_LEN as usize, &hdr.quotient_root) {
+        return Err(StarkError::InvalidQuotientMerklePath);
+    }
+
+    // 2. Verify DEEP(x) matches FRI layer 0 evaluation
+    let omega_lde = Fp::two_adic_root(LOG_LDE_LEN);
+    let omega_trace = Fp::two_adic_root(LOG_TRACE_LEN);
+    let z = hdr.ood_z;
+    let z_next = z.mul_base(omega_trace);
+    let x0 = FRI_COSET_SHIFT.mul(omega_lde.pow(pos0 as u64));
+    let xf = Fp2::from_base(x0);
+    let inv_xz = xf.sub(z).inv().unwrap();
+    let inv_xzn = xf.sub(z_next).inv().unwrap();
+
+    let mut g_pow = Fp2::ONE;
+    let mut sum_z = Fp2::ZERO;
+    let mut sum_zn = Fp2::ZERO;
+    let mut c = 0;
+    while c < NUM_TRACE_COLS {
+        let tv = Fp2::from_base(fp_at(raw, OFF_TROW + c * 8));
+        sum_z = sum_z.add(g_pow.mul(tv.sub(hdr.ood_trace_cur[c])));
+        g_pow = g_pow.mul(hdr.deep_gamma);
+        sum_zn = sum_zn.add(g_pow.mul(tv.sub(hdr.ood_trace_next[c])));
+        g_pow = g_pow.mul(hdr.deep_gamma);
+        c += 1;
+    }
+    let mut j = 0;
+    while j < QUOTIENT_CHUNKS {
+        let qv = Fp2::from_base(fp_at(raw, OFF_QROW + j * 8));
+        sum_z = sum_z.add(g_pow.mul(qv.sub(hdr.ood_quotient[j])));
+        g_pow = g_pow.mul(hdr.deep_gamma);
+        j += 1;
+    }
+    let expected_deep = sum_z.mul(inv_xz).add(sum_zn.mul(inv_xzn));
+    let half0 = LDE_LEN / 2;
+    let actual_deep = if pos0 >= half0 {
+        fp2_at(raw, OFF_FNEG)
+    } else {
+        fp2_at(raw, OFF_FPOS)
+    };
+    if actual_deep != expected_deep {
+        return Err(StarkError::DeepConsistencyMismatch);
+    }
+
+    // 3. Verify all 10 FRI folding layers down to `fri_final_value` directly from `raw`
+    let mut pos = pos0;
+    let mut cur_shift = FRI_COSET_SHIFT;
+    let mut cur_log = LOG_LDE_LEN;
+    let mut sib_byte_off = OFF_FSIB;
+    let mut expected_from_prev: Option<Fp2> = None;
+
+    let mut layer = 0;
+    while layer < STARK_FRI_LAYERS {
+        let n = 1usize << cur_log;
+        let half = n / 2;
+        let pair_idx = pos % half;
+        let is_upper = pos >= half;
+        let depth = (cur_log - 1) as usize;
+        let f_pos = fp2_at(raw, OFF_FPOS + layer * 16);
+        let f_neg = fp2_at(raw, OFF_FNEG + layer * 16);
+
+        let leaf_digest = crate::fri::hash_fri_leaf::<H>(f_pos, f_neg);
+        sha_calls += 1 + depth as u32;
+        if !verify_path_raw::<H>(
+            leaf_digest,
+            pair_idx,
+            raw,
+            sib_byte_off,
+            depth,
+            &hdr.fri_layer_roots[layer],
+        ) {
+            return Err(StarkError::FriFailed(FriError::InvalidMerklePath));
+        }
+        sib_byte_off += depth * 32;
+
+        if let Some(prev) = expected_from_prev {
+            let actual = if is_upper { f_neg } else { f_pos };
+            if actual != prev {
+                return Err(StarkError::FriFailed(FriError::FoldingMismatch));
+            }
+        }
+        let omega = Fp::two_adic_root(cur_log);
+        let x = cur_shift.mul(omega.pow(pair_idx as u64));
+        expected_from_prev = Some(crate::fri::fri_fold_pair(
+            f_pos,
+            f_neg,
+            x,
+            hdr.fri_betas[layer],
+        ));
+        pos = pair_idx;
+        cur_shift = cur_shift.square();
+        cur_log -= 1;
+        layer += 1;
+    }
+
+    if expected_from_prev != Some(hdr.fri_final_value) {
+        return Err(StarkError::FriFailed(FriError::FinalPolyMismatch));
+    }
+
+    Ok(sha_calls)
+}

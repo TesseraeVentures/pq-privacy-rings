@@ -6,6 +6,8 @@ use pq_core::p2_tree::{P2_ROOT_HISTORY, P2_TREE_DEPTH};
 use pq_core::spend_stark::VerifiedStarkHeader;
 use pq_wots_ref::{ROOT_HISTORY_SIZE, TREE_DEPTH, WOTS_CHAINS};
 
+use crate::wire::{STARK_HEADER_BYTES, STARK_QUERY_BYTES};
+
 pub const DISC_POOL: [u8; 8] = *b"PQPOOL01";
 pub const DISC_WOTS_BUF: [u8; 8] = *b"PQWBUF01";
 pub const DISC_STARK_BUF: [u8; 8] = *b"PQSTKB01";
@@ -84,10 +86,12 @@ impl WotsVerificationBuffer {
     }
 }
 
-/// Incremental pure hash-based FRI-STARK verification buffer (`InitStarkBuffer` + `VerifyStarkQuery`).
+/// Incremental pure hash-based FRI-STARK verification buffer (`UploadStarkHeaderChunk` +
+/// `UploadStarkQueryChunk`).
 ///
-/// Stores the OOD-verified `VerifiedStarkHeader` and tracks which of the 28 FRI queries have been
-/// verified on-chain via `sol_sha256` (`verified_queries_mask == (1 << 28) - 1`).
+/// Every transaction stays strictly under Solana's 1,232-byte legacy MTU (`<= 768B` per chunk):
+/// - Header uploaded in 2 chunks (`656B` each) -> OOD AIR identity verified immediately on chunk 1
+/// - Each of 28 FRI queries uploaded in 5 chunks (`<= 768B`) -> verified immediately on chunk 4
 #[repr(C)]
 #[derive(Clone, Debug)]
 pub struct StarkVerificationBuffer {
@@ -102,14 +106,22 @@ pub struct StarkVerificationBuffer {
     pub relayer_fee: u64,
     pub spend_msg_hash: [u8; 32],
     pub verified_queries_mask: u32,
+    pub header_chunks_mask: u8, // 0b11 when both 656B header chunks uploaded & verified
+    pub header_verified: u8,
+    pub active_query_idx: u8,
+    pub query_chunks_mask: u8, // 0b11111 when all 5 chunks of active_query_idx uploaded
     pub finalized: u8,
-    pub _pad: [u8; 3],
+    pub _pad: [u8; 7],
     pub header: VerifiedStarkHeader,
+    pub header_staging: [u8; STARK_HEADER_BYTES],
+    pub query_staging: [u8; STARK_QUERY_BYTES],
 }
 
 impl StarkVerificationBuffer {
     pub const LEN: usize = core::mem::size_of::<Self>();
     pub const ALL_QUERIES_MASK: u32 = (1u32 << FRI_NUM_QUERIES) - 1;
+    pub const ALL_HEADER_CHUNKS_MASK: u8 = 0b11;
+    pub const ALL_QUERY_CHUNKS_MASK: u8 = 0b11111;
 
     #[inline]
     pub fn from_bytes_mut(data: &mut [u8]) -> Option<&mut Self> {

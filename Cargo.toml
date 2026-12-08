@@ -5,6 +5,7 @@ members = [
     "crates/pq-core",
     "crates/pq-migration",
     "program",
+    "examples/pq-demo-server",
 ]
 
 [workspace.package]
