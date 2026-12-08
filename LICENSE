@@ -1,0 +1,27 @@
+PQ Privacy Rings — Open-Core Licensing Notice
+Copyright (c) 2026 Tesserae Ventures
+
+This repository uses an explicit per-directory Open-Core licensing model.
+See LICENSING.md for the full directory-to-license mapping.
+
+1. Public Verification, Formal Proofs, Reference Primitives & Client SDK
+   (MIT OR Apache-2.0, at your option):
+     - formal/            (Lean 4 formal verification proofs & golden vectors)
+     - sdk/               (TypeScript client interfaces, types & SDK)
+     - crates/wots-ref/   (Reference WOTS+ hash-chain primitives & test vectors)
+     - examples/          (Demo scripts, CLI walkthroughs & benchmarks)
+   See LICENSE-MIT and LICENSE-APACHE.
+
+2. Core On-Chain Protocol, Batch Verifier & Migration Engine
+   (Business Source License 1.1 -> Apache-2.0 on 2029-12-09):
+     - program/               (Pinocchio Solana sBPF PQ Privacy Rings program)
+     - crates/pq-core/        (Production WOTS+ batch verifier, ML-KEM note
+                               sealing & hash-based ZK membership core)
+     - crates/pq-migration/   (Classical-to-PQ note migration orchestrator)
+   See LICENSE-BSL-1.1.
+
+Non-production use—including Solana devnet/testnet testing, hackathon judging,
+independent security auditing, formal verification (`lake build`), and academic
+research—is explicitly permitted across the entire repository.
+
+For commercial licensing inquiries, contact Tesserae Ventures.

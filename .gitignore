@@ -1,0 +1,29 @@
+# Rust / Cargo / Solana
+target/
+**/*.rs.bk
+*.so
+test-ledger/
+.anchor/
+
+# Lean 4 / Lake
+.lake/
+formal/.lake/
+
+# Node / TypeScript
+node_modules/
+dist/
+.next/
+*.tsbuildinfo
+
+# Secrets & Local Keys (NEVER commit wallet keypairs or env files)
+.env
+.env.*
+*.keypair.json
+*id.json
+keys/
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
+*.log
