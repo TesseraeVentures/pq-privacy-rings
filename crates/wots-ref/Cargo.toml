@@ -1,0 +1,18 @@
+[package]
+name = "pq-wots-ref"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license = "MIT OR Apache-2.0"
+description = "Reference no_std Winternitz WOTS+ (w=16, SHA-256), hash commitments, and depth-20 incremental SHA-256 Merkle tree for PQ Privacy Rings on Solana."
+
+[features]
+default = ["std"]
+std = ["sha2/std", "dep:serde", "dep:serde_json", "dep:hex"]
+
+[dependencies]
+sha2 = { workspace = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+hex = { workspace = true, optional = true }

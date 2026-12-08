@@ -1,0 +1,23 @@
+[package]
+name = "pq-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license = "LicenseRef-BSL-1.1"
+description = "End-to-end post-quantum privacy core: ML-KEM-768 note sealing, Goldilocks Poseidon2, and pure hash-based FRI-STARK unlinkable membership proofs (zero elliptic curves, zero trusted setup)."
+
+[features]
+default = ["std"]
+std = ["pq-wots-ref/std", "dep:fips203", "dep:chacha20poly1305", "dep:hkdf", "dep:rand", "dep:rand_chacha", "dep:serde", "dep:serde_json"]
+
+[dependencies]
+pq-wots-ref = { path = "../wots-ref", default-features = false }
+sha2 = { workspace = true }
+fips203 = { version = "0.4.3", optional = true }
+chacha20poly1305 = { workspace = true, optional = true }
+hkdf = { workspace = true, optional = true }
+rand = { workspace = true, optional = true }
+rand_chacha = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }

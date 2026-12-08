@@ -1,0 +1,11 @@
+import PqPrivacyRings
+
+#print axioms PqPrivacyRings.value_conservation
+#print axioms PqPrivacyRings.note_split_conservation
+#print axioms PqPrivacyRings.no_double_spend
+#print axioms PqPrivacyRings.spend_burns_nullifier_forever
+#print axioms PqPrivacyRings.no_classical_bypass
+#print axioms PqPrivacyRings.spend_requires_complete_wots
+#print axioms PqPrivacyRings.wots_checksum_strictly_decreases
+#print axioms PqPrivacyRings.wots_checksum_fits_3_nibbles
+#print axioms PqPrivacyRings.migration_conservation

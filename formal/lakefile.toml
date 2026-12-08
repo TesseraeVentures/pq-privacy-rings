@@ -1,0 +1,6 @@
+name = "pq-privacy-rings-formal"
+version = "0.1.0"
+defaultTargets = ["PqPrivacyRings"]
+
+[[lean_lib]]
+name = "PqPrivacyRings"

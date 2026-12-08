@@ -1,0 +1,16 @@
+{
+  "name": "@tesserae/pq-privacy-rings-sdk",
+  "version": "0.1.0",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "description": "TypeScript/JavaScript client SDK for Hash-Based PQ Privacy Rings on Solana (WOTS+, SHA-256 Merkle tree, chunked transaction builders).",
+  "exports": {
+    ".": {
+      "types": "./src/wots.d.ts",
+      "import": "./src/wots.mjs"
+    }
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}

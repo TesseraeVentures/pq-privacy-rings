@@ -1,0 +1,35 @@
+[package]
+name = "pq-privacy-rings-program"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license = "LicenseRef-BSL-1.1"
+description = "Native Pinocchio Solana sBPF program for Hash-Based PQ Privacy Rings (WOTS+ via sol_sha256, depth-20 SHA-256 Merkle pool, nullifier PDAs, classical-to-PQ migration)."
+
+[lib]
+name = "pq_privacy_rings_program"
+crate-type = ["cdylib", "lib"]
+
+[features]
+default = []
+bpf-entrypoint = []
+no-entrypoint = []
+
+[dependencies]
+pinocchio = { workspace = true, features = ["cpi"] }
+pinocchio-system = { workspace = true }
+solana-sha256-hasher = { version = "3.1.0", default-features = false, features = ["sha2"] }
+pq-wots-ref = { path = "../crates/wots-ref", default-features = false }
+pq-core = { path = "../crates/pq-core", default-features = false }
+
+[dev-dependencies]
+pq-wots-ref = { path = "../crates/wots-ref", features = ["std"] }
+pq-core = { path = "../crates/pq-core", features = ["std"] }
+
+[lints.rust.unexpected_cfgs]
+level = "allow"
+check-cfg = [
+    'cfg(target_os, values("solana"))',
+    'cfg(feature, values("bpf-entrypoint", "no-entrypoint"))',
+]
