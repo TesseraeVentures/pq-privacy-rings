@@ -234,6 +234,7 @@
         <button class="btn" id="btn-spend" onclick="runSpend()" disabled>3. Unlinkable Private Spend (Hash-STARK + WOTS+)</button>
         <button class="btn danger" id="btn-replay" onclick="runReplay()" disabled>4. Test Nullifier Replay Attack</button>
         <button class="btn" id="btn-migrate" onclick="runMigrate()" disabled>5. Classical → PQ Migration (Ed25519-PoKoS)</button>
+        <button class="btn" id="btn-reset" onclick="runReset()" style="margin-left:auto;color:var(--muted);">Reset Demo</button>
       </div>
 
       <div class="grid-2" style="margin-bottom:14px;">
@@ -293,6 +294,7 @@
 let currentView = "you";
 let shorActive = false;
 let lastSpend = null;
+const SESSION_ID = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : String(Math.random()).slice(2);
 const logEl = document.getElementById("tx-log");
 
 function appendLog(msg) {
@@ -362,8 +364,22 @@ function renderInspect() {
 }
 
 async function post(url) {
-  const r = await fetch(url, { method: "POST" });
+  const r = await fetch(url, { method: "POST", headers: { "X-Session-Id": SESSION_ID } });
   return r.json();
+}
+
+async function runReset() {
+  const d = await post("/api/reset");
+  lastSpend = null;
+  document.getElementById("m-bal").textContent = `${d.pool_balance_usdc.toFixed(2)} USDC`;
+  document.getElementById("m-notes").textContent = `${d.anonymity_set_notes} notes`;
+  document.getElementById("btn-deposit").disabled = true;
+  document.getElementById("btn-spend").disabled = true;
+  document.getElementById("btn-replay").disabled = true;
+  document.getElementById("btn-migrate").disabled = true;
+  document.getElementById("spend-status").textContent = "READY";
+  document.getElementById("inspect-rows").innerHTML = `<div class="row"><span class="muted">Status</span><span class="mono">Session reset — click Step 1 to generate fresh quantum-safe keys.</span></div>`;
+  appendLog("SESSION RESET: Fresh isolated PQ Privacy Ring pool initialized (25.00 USDC, 4 decoy notes).");
 }
 
 async function runKeygen() {
@@ -419,14 +435,17 @@ async function runMigrate() {
 
 async function boot() {
   const [st, au] = await Promise.all([
-    fetch("/api/state").then(r => r.json()),
+    fetch("/api/state", { headers: { "X-Session-Id": SESSION_ID } }).then(r => r.json()),
     fetch("/api/audit").then(r => r.json()),
   ]);
   document.getElementById("m-bal").textContent = `${st.pool_balance_usdc.toFixed(2)} USDC`;
   document.getElementById("m-notes").textContent = `${st.anonymity_set_notes} notes`;
-  document.getElementById("agave-cu-rows").innerHTML = (au.agave_benchmarks || []).map(b =>
-    `<div class="row"><span><strong>${b.ix}</strong> <span class="muted">(${b.bytes})</span></span><span class="mono" style="color:var(--cyan)">${b.cus} CUs</span></div>`
-  ).join("");
+  document.getElementById("agave-cu-rows").innerHTML = (au.agave_benchmarks || []).map(b => {
+    const proof = b.tx
+      ? ` <a href="https://explorer.solana.com/tx/${b.tx}?cluster=devnet" target="_blank" rel="noopener" style="color:var(--green);text-decoration:none;margin-left:8px;font-size:11px;">Devnet ↗</a>`
+      : ` <span class="muted" style="margin-left:8px;font-size:11px;">LiteSVM</span>`;
+    return `<div class="row"><span><strong>${b.ix}</strong> <span class="muted">(${b.bytes})</span></span><span class="mono" style="color:var(--cyan)">${b.cus} CUs${proof}</span></div>`;
+  }).join("");
   document.getElementById("agave-atk-rows").innerHTML = (au.agave_attacks || []).map(a =>
     `<div class="row"><span>${a.name}</span><span class="tag ok">${a.code}</span></div>`
   ).join("");

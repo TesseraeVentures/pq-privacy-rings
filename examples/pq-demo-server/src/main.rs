@@ -13,7 +13,7 @@ use std::{
     net::{TcpListener, TcpStream},
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use pq_core::{
@@ -156,7 +156,7 @@ fn rand32() -> [u8; 32] {
 
 fn send_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) {
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, X-Session-Id\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(header.as_bytes());
@@ -168,7 +168,41 @@ fn send_json<T: Serialize>(stream: &mut TcpStream, status: &str, val: &T) {
     send_response(stream, status, "application/json; charset=utf-8", &body);
 }
 
-fn handle_request(mut stream: TcpStream, state: Arc<Mutex<DemoState>>, ui_path: PathBuf) {
+type SessionStore = Arc<Mutex<HashMap<String, Arc<Mutex<DemoState>>>>>;
+
+fn get_or_create_session(sessions: &SessionStore, sid: &str) -> Arc<Mutex<DemoState>> {
+    let mut map = sessions.lock().unwrap();
+    if let Some(existing) = map.get(sid) {
+        return Arc::clone(existing);
+    }
+    if map.len() >= 128 {
+        map.clear();
+    }
+    let fresh = Arc::new(Mutex::new(DemoState::new()));
+    map.insert(sid.to_string(), Arc::clone(&fresh));
+    fresh
+}
+
+fn extract_session_id(req: &str) -> String {
+    for line in req.lines().skip(1) {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.eq_ignore_ascii_case("x-session-id") {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() && trimmed.len() <= 64 {
+                    return trimmed.to_string();
+                }
+            }
+        }
+    }
+    "default".to_string()
+}
+
+fn handle_request(mut stream: TcpStream, sessions: SessionStore, ui_dir: PathBuf) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
     let mut buf = [0u8; 8192];
     let n = match stream.read(&mut buf) {
         Ok(n) if n > 0 => n,
@@ -178,27 +212,32 @@ fn handle_request(mut stream: TcpStream, state: Arc<Mutex<DemoState>>, ui_path: 
     let first_line = req.lines().next().unwrap_or("");
     let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or("GET");
-    let path = parts.next().unwrap_or("/");
+    let raw_path = parts.next().unwrap_or("/");
+    let path = raw_path.split('?').next().unwrap_or("/");
 
     if method == "OPTIONS" {
         send_response(&mut stream, "204 No Content", "text/plain", b"");
         return;
     }
 
+    let sid = extract_session_id(&req);
+    let state = get_or_create_session(&sessions, &sid);
+
     match (method, path) {
-        ("GET", "/") | ("GET", "/index.html") => match fs::read(&ui_path) {
+        ("GET", "/") | ("GET", "/index.html") => match fs::read(ui_dir.join("index.html")) {
             Ok(html) => send_response(&mut stream, "200 OK", "text/html; charset=utf-8", &html),
             Err(_) => send_response(&mut stream, "404 Not Found", "text/plain", b"ui/index.html not found"),
         },
         ("GET", "/assets/whether-logo.png") => {
-            let logo_path = ui_path
-                .parent()
-                .map(|p| p.join("assets/whether-logo.png"))
-                .unwrap_or_else(|| PathBuf::from("ui/assets/whether-logo.png"));
-            match fs::read(&logo_path) {
+            match fs::read(ui_dir.join("assets/whether-logo.png")) {
                 Ok(png) => send_response(&mut stream, "200 OK", "image/png", &png),
                 Err(_) => send_response(&mut stream, "404 Not Found", "text/plain", b"logo not found"),
             }
+        }
+        ("POST", "/api/reset") => {
+            let mut map = sessions.lock().unwrap();
+            map.insert(sid, Arc::new(Mutex::new(DemoState::new())));
+            send_json(&mut stream, "200 OK", &json!({ "reset": true, "pool_balance_usdc": 25.0, "anonymity_set_notes": 4 }));
         }
         ("GET", "/api/state") => {
             let st = state.lock().unwrap();
@@ -659,15 +698,15 @@ fn handle_request(mut stream: TcpStream, state: Arc<Mutex<DemoState>>, ui_path: 
                     "devnet_program_id": devnet_program_id,
                     "devnet_finalize_tx": "2jGwEPYXUERBBbwBuUDrUwLnwXtXLzwytrSNsJ6hjBxH5fbLFMzNPsayga8swJS49XR4xwjF8PiBDoFRPQDxa6VZ",
                     "agave_benchmarks": [
-                        { "tag": 0, "ix": "InitPool", "bytes": "2B", "cus": "3,380", "note": "Const P2_EMPTY_ROOT + SHA-256 root" },
-                        { "tag": 1, "ix": "PqShieldDeposit", "bytes": "73B", "cus": "647,671", "note": "SOL deposit CPI + dual depth-20 trees" },
-                        { "tag": 2, "ix": "UploadWotsChunk ×3", "bytes": "834B / 802B / 802B", "cus": "99,023", "note": "67 chains via native sol_sha256" },
-                        { "tag": 3, "ix": "FinalizeWotsSpend", "bytes": "845B", "cus": "29,606", "note": "128,629 CUs total 4-tx WOTS+ spend!" },
-                        { "tag": 6, "ix": "UploadStarkHeader ×2", "bytes": "658B × 2", "cus": "418 / 388,307", "note": "DEEP-ALI OOD AIR (3 batch invs) + PoW" },
-                        { "tag": 7, "ix": "UploadStarkQuery (28/28)", "bytes": "≤ 771B × 5", "cus": "228,247 avg", "note": "Pure SHA-256 FRI query on sBPF VM" },
-                        { "tag": 8, "ix": "FinalizeStarkPrivateSpend", "bytes": "9B", "cus": "1,115,763", "note": "WOTS+ + 28/28 STARK + 0 leaf leaked" },
-                        { "tag": 4, "ix": "MigrateClassicalToPq", "bytes": "113B", "cus": "646,303", "note": "Classical nullifier burn + PQ mint" },
-                        { "tag": 5, "ix": "SetPqUpgradeAuthority", "bytes": "73B", "cus": "139", "note": "PQ multisig + Ed25519-PoKoS hash" }
+                        { "tag": 0, "ix": "InitPool", "bytes": "2B", "cus": "3,380", "tx": "3XnUzCUb7wsZWdWQUJbKTsptYjVSAWTMNgptTmyC2rKXkGA2TEwudraQaJPGztRck9PJQ3mLogRGW78b9iU31g2M" },
+                        { "tag": 1, "ix": "PqShieldDeposit", "bytes": "73B", "cus": "647,765", "tx": "3s7SzUi28bGVRSwewQ9KoDJUyrEofvMn9a4Ya7xQxDUmTrTrStfyauFzrSTHfuYdFXEiZYxpMpCULdGKKsgsKVo" },
+                        { "tag": 2, "ix": "UploadWotsChunk ×3", "bytes": "834B / 802B / 802B", "cus": "99,018", "tx": "5StyrbSEcHZhBqLZqcoj3Py7rfkHWWTe2igWgcFsh6H8FGQFJb5EZxGFzhJnA21eqB22NoTv1D6dRkuJ8tX6DwZ1" },
+                        { "tag": 3, "ix": "FinalizeWotsSpend", "bytes": "845B", "cus": "29,605", "tx": "2jGwEPYXUERBBbwBuUDrUwLnwXtXLzwytrSNsJ6hjBxH5fbLFMzNPsayga8swJS49XR4xwjF8PiBDoFRPQDxa6VZ" },
+                        { "tag": 6, "ix": "UploadStarkHeader ×2", "bytes": "658B × 2", "cus": "418 / 388,339", "tx": null },
+                        { "tag": 7, "ix": "UploadStarkQuery (28/28)", "bytes": "≤ 771B × 5", "cus": "228,100 avg", "tx": null },
+                        { "tag": 8, "ix": "FinalizeStarkPrivateSpend", "bytes": "9B", "cus": "1,115,712", "tx": null },
+                        { "tag": 4, "ix": "MigrateClassicalToPq", "bytes": "113B", "cus": "646,248", "tx": "NeAhBmsFwneL41iDCEqhAcFybDKR21poE69uuHwwBGga9aXMkVN3RQPSJgpLQxkdMY7hcNo394hJoMP1uUppUEg" },
+                        { "tag": 5, "ix": "SetPqUpgradeAuthority", "bytes": "73B", "cus": "139", "tx": "12snjR1KYrBuDUdhdKqaP45GnHVBJvxEa5ZZqwyEXk59EKowpCm6qWSUj4wTbvEzWWBmqFVXQUPbaBQXX5dBDeX" }
                     ],
                     "agave_attacks": [
                         { "name": "Replay spent WOTS+ nullifier", "code": "0x6006 NullifierAlreadySpent" },
@@ -702,14 +741,17 @@ fn handle_request(mut stream: TcpStream, state: Arc<Mutex<DemoState>>, ui_path: 
 
 fn main() {
     let port = std::env::var("PORT").unwrap_or_else(|_| "8790".to_string());
-    let addr = format!("127.0.0.1:{port}");
-    let ui_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../ui/index.html");
-    let state = Arc::new(Mutex::new(DemoState::new()));
+    let bind_host = std::env::var("BIND_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
+    let addr = format!("{bind_host}:{port}");
+    let ui_dir = std::env::var("UI_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../ui"));
+    let sessions: SessionStore = Arc::new(Mutex::new(HashMap::new()));
     let listener = TcpListener::bind(&addr).expect("bind pq-demo-server");
-    println!("PQ Privacy Rings interactive demo live at http://{addr}");
+    println!("PQ Privacy Rings interactive demo live at http://{addr} (ui={})", ui_dir.display());
     for stream in listener.incoming().flatten() {
-        let st = Arc::clone(&state);
-        let ui = ui_path.clone();
-        std::thread::spawn(move || handle_request(stream, st, ui));
+        let sess = Arc::clone(&sessions);
+        let ui = ui_dir.clone();
+        std::thread::spawn(move || handle_request(stream, sess, ui));
     }
 }
