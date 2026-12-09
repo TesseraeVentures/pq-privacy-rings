@@ -95,7 +95,7 @@ test("All 9 Pinocchio instruction wire builders obey exact byte lengths & Solana
     [1 + 97 + 23 * 32, 1 + 97 + 22 * 32, 1 + 97 + 22 * 32], // 834, 802, 802
   );
   assert.equal(plan.finalizeIx.data[0], IX_TAG.FINALIZE_WOTS_SPEND);
-  assert.equal(plan.finalizeIx.data.length, 1 + 916);
+  assert.equal(plan.finalizeIx.data.length, 1 + 844);
   assert.equal(plan.finalizeIx.accounts.length, 6);
 
   // Conservation check rejects invalid split

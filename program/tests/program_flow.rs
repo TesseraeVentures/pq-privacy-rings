@@ -62,6 +62,8 @@ fn full_pinocchio_state_machine_deposit_chunked_wots_spend_and_replay_protection
 
     // 4. Finalize spend: split 10.00 -> 4.00 note1 + 2.45 note2 + 3.50 withdraw + 0.05 relayer fee
     let siblings = zero_hashes::<HostSha256>(); // leaf 0 in single-leaf tree has all-zero siblings
+    let c1 = pq_wots_ref::compute_note_commitment::<HostSha256>(4_000_000, &mint, &out1_pk, &out1_rho);
+    let c2 = pq_wots_ref::compute_note_commitment::<HostSha256>(2_450_000, &mint, &out2_pk, &out2_rho);
     let new_root = finalize_wots_spend_state(
         &mut pool,
         &mut wots_buf,
@@ -74,11 +76,9 @@ fn full_pinocchio_state_machine_deposit_chunked_wots_spend_and_replay_protection
         leaf_idx,
         &siblings,
         4_000_000,
-        out1_pk,
-        out1_rho,
+        c1,
         2_450_000,
-        out2_pk,
-        out2_rho,
+        c2,
         3_500_000,
         50_000,
     )
@@ -101,11 +101,9 @@ fn full_pinocchio_state_machine_deposit_chunked_wots_spend_and_replay_protection
         leaf_idx,
         &siblings,
         4_000_000,
-        out1_pk,
-        out1_rho,
+        c1,
         2_450_000,
-        out2_pk,
-        out2_rho,
+        c2,
         3_500_000,
         50_000,
     );

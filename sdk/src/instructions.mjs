@@ -211,7 +211,7 @@ export function buildUploadWotsChunkIxs({
 }
 
 /**
- * Tag 3 (`FinalizeWotsSpend`): Finalize direct WOTS+ spend (`917B` data, fits single legacy tx).
+ * Tag 3 (`FinalizeWotsSpend`): Finalize direct WOTS+ spend (`845B` data -> `1,215B` full 8-account tx < `1,232B` MTU).
  */
 export function buildFinalizeWotsSpendIx({
   programId,
@@ -223,7 +223,6 @@ export function buildFinalizeWotsSpendIx({
   relayer = null,
   root,
   nullifier,
-  spentSlot,
   inAmount,
   inRho,
   leafIndex,
@@ -242,26 +241,21 @@ export function buildFinalizeWotsSpendIx({
   for (let i = 0; i < TREE_DEPTH; i += 1) {
     assertBytes(merkleSiblings[i], 32, `merkleSiblings[${i}]`);
   }
-  assertBytes(out1.pkHash, 32, "out1.pkHash");
-  assertBytes(out1.rho, 32, "out1.rho");
-  assertBytes(out2.pkHash, 32, "out2.pkHash");
-  assertBytes(out2.rho, 32, "out2.rho");
+  assertBytes(out1.commitment, 32, "out1.commitment");
+  assertBytes(out2.commitment, 32, "out2.commitment");
 
   const data = concatBytes([
     new Uint8Array([IX_TAG.FINALIZE_WOTS_SPEND]),
     root,
     nullifier,
-    u64le(spentSlot),
     u64le(inAmount),
     inRho,
     u32le(leafIndex),
     ...merkleSiblings,
     u64le(out1.amount),
-    out1.pkHash,
-    out1.rho,
+    out1.commitment,
     u64le(out2.amount),
-    out2.pkHash,
-    out2.rho,
+    out2.commitment,
     u64le(withdrawAmount),
     u64le(relayerFee),
   ]);

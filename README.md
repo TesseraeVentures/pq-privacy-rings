@@ -44,7 +44,7 @@ Every instruction was executed end-to-end on **real Agave SVM (`LiteSVM`)** agai
 | `0` | `InitPool` | `2B` | `1` | **`3,380`** | Initializes dual SHA-256 + Poseidon2 depth-20 frontiers & empty roots |
 | `1` | `PqShieldDeposit` | `73B` | `1` | **`647,702`** | Validates vault, runs SOL deposit CPI, inserts dual note commitments |
 | `2` | `UploadWotsChunk` | `834B / 802B / 802B` | `3` | **`36.9K / 34.5K / 30.7K`** | Advances `23 + 22 + 22 = 67` WOTS+ chains via native `sol_sha256` |
-| `3` | `FinalizeWotsSpend` | `917B` | `1` | **`30,007`** | Checks 3/3 WOTS+ chunks, `pk_hash`, Merkle path, conservation, burns nullifier, settles vault payout (`132.1K` CUs total) |
+| `3` | `FinalizeWotsSpend` | `845B` | `1` | **`29,606`** | Checks 3/3 WOTS+ chunks, `pk_hash`, Merkle path, conservation, `Clock::slot`, burns nullifier, settles vault payout (`128.6K` CUs total) |
 | `4` | `MigrateClassicalToPq` | `113B` | `1` | **`646,303`** | Atomically burns classical nullifier & mints dual PQ note |
 | `5` | `SetPqUpgradeAuthority` | `73B` | `1` | **`139`** | Binds PQ multisig authority, emergency timelock, & `Ed25519-PoKoS` recovery hash |
 | `6` | `UploadStarkHeaderChunk` | `658B × 2` | `2` | **`418` / `388,307`** | Stages `1,312B` header & verifies DEEP-ALI OOD AIR algebraic identity + PoW grinding |

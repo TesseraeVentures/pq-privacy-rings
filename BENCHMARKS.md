@@ -19,8 +19,8 @@ Every single instruction stays well below Solana's `1,232`-byte legacy transacti
 | `2` | `UploadWotsChunk #0` | `834B` | `1/3` | **`36,941 CUs`** | 23 WOTS+ chains verified via native `sol_sha256` |
 | `2` | `UploadWotsChunk #1` | `802B` | `2/3` | **`34,468 CUs`** | 22 WOTS+ chains verified via native `sol_sha256` |
 | `2` | `UploadWotsChunk #2` | `802B` | `3/3` | **`30,731 CUs`** | 22 WOTS+ chains verified via native `sol_sha256` |
-| `3` | `FinalizeWotsSpend` | `917B` | `1` | **`30,007 CUs`** | `pk_hash` check + depth-20 SHA-256 path + conservation + nullifier burn + vault SOL payout |
-| — | **Total Direct WOTS+ Private Spend** | `3,355B` | `4 txs` | **`132,147 CUs`** | **Total across all 4 txs is under a single default 200K CU budget!** |
+| `3` | `FinalizeWotsSpend` | `845B` | `1` | **`29,606 CUs`** | `pk_hash` check + depth-20 SHA-256 path + conservation + `Clock::slot` + nullifier burn + vault SOL payout (`1,215B` full 8-account tx `< 1,232B` MTU) |
+| — | **Total Direct WOTS+ Private Spend** | `3,283B` | `4 txs` | **`128,629 CUs`** | **Verified live on Agave 4.4.1 validator RPC — under a single default 200K CU budget!** |
 | `6` | `UploadStarkHeaderChunk #0` | `658B` | `1/2` | **`418 CUs`** | Zero-copy staging of first half of `1,312B` STARK header |
 | `6` | `UploadStarkHeaderChunk #1` | `658B` | `2/2` | **`388,307 CUs`** | DEEP-ALI OOD AIR identity (Montgomery batch inversion) + PoW grinding + Fiat-Shamir |
 | `7` | `UploadStarkQueryChunk (0..3)` | `≤ 771B` | `4/5` | **`548 CUs` avg** | Zero-copy staging into `StarkVerificationBuffer.query_staging` |

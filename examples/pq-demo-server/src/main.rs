@@ -641,18 +641,41 @@ fn handle_request(mut stream: TcpStream, state: Arc<Mutex<DemoState>>, ui_path: 
             );
         }
         ("GET", "/api/audit") => {
+            let devnet_program_id = std::env::var("DEVNET_PROGRAM_ID").ok();
             send_json(
                 &mut stream,
                 "200 OK",
                 &json!({
-                    "sbpf_binary_kb": 176,
+                    "sbpf_binary_kb": 221,
                     "elliptic_curves": 0,
                     "trusted_setup": false,
                     "lean4_theorems": 13,
                     "lean4_sorry": 0,
                     "lean4_custom_axioms": 0,
                     "rust_tests_passing": 13,
-                    "ts_sdk_parity_passing": true,
+                    "ts_sdk_tests_passing": 4,
+                    "agave_svm_attacks_rejected": 7,
+                    "devnet_program_id": devnet_program_id,
+                    "agave_benchmarks": [
+                        { "tag": 0, "ix": "InitPool", "bytes": "2B", "cus": "3,380", "note": "Const P2_EMPTY_ROOT + SHA-256 root" },
+                        { "tag": 1, "ix": "PqShieldDeposit", "bytes": "73B", "cus": "647,671", "note": "SOL deposit CPI + dual depth-20 trees" },
+                        { "tag": 2, "ix": "UploadWotsChunk ×3", "bytes": "834B / 802B / 802B", "cus": "99,023", "note": "67 chains via native sol_sha256" },
+                        { "tag": 3, "ix": "FinalizeWotsSpend", "bytes": "845B", "cus": "29,606", "note": "128,629 CUs total 4-tx WOTS+ spend!" },
+                        { "tag": 6, "ix": "UploadStarkHeader ×2", "bytes": "658B × 2", "cus": "418 / 388,307", "note": "DEEP-ALI OOD AIR (3 batch invs) + PoW" },
+                        { "tag": 7, "ix": "UploadStarkQuery (28/28)", "bytes": "≤ 771B × 5", "cus": "228,247 avg", "note": "Pure SHA-256 FRI query on sBPF VM" },
+                        { "tag": 8, "ix": "FinalizeStarkPrivateSpend", "bytes": "9B", "cus": "1,115,763", "note": "WOTS+ + 28/28 STARK + 0 leaf leaked" },
+                        { "tag": 4, "ix": "MigrateClassicalToPq", "bytes": "113B", "cus": "646,303", "note": "Classical nullifier burn + PQ mint" },
+                        { "tag": 5, "ix": "SetPqUpgradeAuthority", "bytes": "73B", "cus": "139", "note": "PQ multisig + Ed25519-PoKoS hash" }
+                    ],
+                    "agave_attacks": [
+                        { "name": "Replay spent WOTS+ nullifier", "code": "0x6006 NullifierAlreadySpent" },
+                        { "name": "Replay spent STARK nullifier", "code": "0x6006 NullifierAlreadySpent" },
+                        { "name": "Finalize 2/3 incomplete WOTS+", "code": "0x6008 WotsIncomplete" },
+                        { "name": "1-bit forged WOTS+ chain", "code": "0x6009 WotsPkHashMismatch" },
+                        { "name": "1-bit forged STARK FRI query", "code": "0x600F StarkQueryInvalid" },
+                        { "name": "Finalize 0/28 incomplete STARK", "code": "0x6010 StarkIncomplete" },
+                        { "name": "Spoofed non-program-owned pool", "code": "0x600C Unauthorized" }
+                    ],
                     "theorems": [
                         "value_conservation",
                         "note_split_conservation",

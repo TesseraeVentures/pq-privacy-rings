@@ -94,13 +94,12 @@ export function buildFinalizeWotsSpendIx(params: {
   relayer?: unknown | null;
   root: Uint8Array;
   nullifier: Uint8Array;
-  spentSlot: bigint | number;
   inAmount: bigint | number;
   inRho: Uint8Array;
   leafIndex: number;
   merkleSiblings: Uint8Array[];
-  out1: { amount: bigint | number; pkHash: Uint8Array; rho: Uint8Array };
-  out2: { amount: bigint | number; pkHash: Uint8Array; rho: Uint8Array };
+  out1: { amount: bigint | number; commitment: Uint8Array };
+  out2: { amount: bigint | number; commitment: Uint8Array };
   withdrawAmount: bigint | number;
   relayerFee?: bigint | number;
 }): InstructionSpec;

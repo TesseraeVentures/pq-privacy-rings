@@ -361,11 +361,12 @@ fn main() {
     }
 
     let sibs0 = sha_siblings_for(&sha_leaves, 0);
-    let mut fin0_data = Vec::with_capacity(917);
+    let c1_0 = compute_note_commitment::<HostSha256>(4_000_000, &mint_bytes, &out1_pk, &out1_rho);
+    let c2_0 = compute_note_commitment::<HostSha256>(2_450_000, &mint_bytes, &out2_pk, &out2_rho);
+    let mut fin0_data = Vec::with_capacity(845);
     fin0_data.push(3u8);
     fin0_data.extend_from_slice(&cur_sha_root);
     fin0_data.extend_from_slice(&nf0);
-    fin0_data.extend_from_slice(&312_050_000u64.to_le_bytes());
     fin0_data.extend_from_slice(&amt0.to_le_bytes());
     fin0_data.extend_from_slice(&rho0);
     fin0_data.extend_from_slice(&0u32.to_le_bytes());
@@ -373,11 +374,9 @@ fn main() {
         fin0_data.extend_from_slice(s);
     }
     fin0_data.extend_from_slice(&4_000_000u64.to_le_bytes());
-    fin0_data.extend_from_slice(&out1_pk);
-    fin0_data.extend_from_slice(&out1_rho);
+    fin0_data.extend_from_slice(&c1_0);
     fin0_data.extend_from_slice(&2_450_000u64.to_le_bytes());
-    fin0_data.extend_from_slice(&out2_pk);
-    fin0_data.extend_from_slice(&out2_rho);
+    fin0_data.extend_from_slice(&c2_0);
     fin0_data.extend_from_slice(&3_500_000u64.to_le_bytes());
     fin0_data.extend_from_slice(&50_000u64.to_le_bytes());
 
@@ -724,7 +723,7 @@ fn main() {
     let mut incomplete_fin = vec![3u8];
     incomplete_fin.extend_from_slice(&cur_sha_root);
     incomplete_fin.extend_from_slice(&[0xEEu8; 32]);
-    incomplete_fin.extend_from_slice(&[0u8; 916 - 64]);
+    incomplete_fin.extend_from_slice(&[0u8; 844 - 64]);
     assert_custom_err(
         send_ix(
             &mut svm,
@@ -775,7 +774,7 @@ fn main() {
     let mut forged_fin = vec![3u8];
     forged_fin.extend_from_slice(&cur_sha_root);
     forged_fin.extend_from_slice(&[0xEFu8; 32]); // distinct nullifier byte so tx signature is unique in same blockhash
-    forged_fin.extend_from_slice(&[0u8; 916 - 64]);
+    forged_fin.extend_from_slice(&[0u8; 844 - 64]);
     assert_custom_err(
         send_ix(
             &mut svm,

@@ -17,7 +17,11 @@ pub mod sha256;
 pub mod state;
 pub mod wire;
 
-use pinocchio::{error::ProgramError, AccountView, Address, ProgramResult};
+use pinocchio::{
+    error::ProgramError,
+    sysvars::{clock::Clock, Sysvar},
+    AccountView, Address, ProgramResult,
+};
 use pq_core::{
     goldilocks::{bytes32_to_fp4, fp4_to_bytes32, Fp, Fp2},
     p2_tree::{p2_empty_root, p2_zero_hashes, P2_ROOT_HISTORY, P2_TREE_DEPTH},
@@ -279,11 +283,9 @@ pub fn finalize_wots_spend_state(
     leaf_index: u32,
     merkle_siblings: &[[u8; 32]; TREE_DEPTH],
     out1_amount: u64,
-    out1_pk_hash: [u8; 32],
-    out1_rho: [u8; 32],
+    out1_commitment: [u8; 32],
     out2_amount: u64,
-    out2_pk_hash: [u8; 32],
-    out2_rho: [u8; 32],
+    out2_commitment: [u8; 32],
     withdraw_amount: u64,
     relayer_fee: u64,
 ) -> Result<[u8; 32], PqRingError> {
@@ -340,23 +342,11 @@ pub fn finalize_wots_spend_state(
 
     let mut latest_root = pool.roots[pool.current_root_index as usize];
     if out1_amount > 0 {
-        let c1 = compute_note_commitment::<SolanaSha256>(
-            out1_amount,
-            &pool.mint,
-            &out1_pk_hash,
-            &out1_rho,
-        );
-        let (_, r1) = pool_insert_leaf(pool, c1)?;
+        let (_, r1) = pool_insert_leaf(pool, out1_commitment)?;
         latest_root = r1;
     }
     if out2_amount > 0 {
-        let c2 = compute_note_commitment::<SolanaSha256>(
-            out2_amount,
-            &pool.mint,
-            &out2_pk_hash,
-            &out2_rho,
-        );
-        let (_, r2) = pool_insert_leaf(pool, c2)?;
+        let (_, r2) = pool_insert_leaf(pool, out2_commitment)?;
         latest_root = r2;
     }
     Ok(latest_root)
@@ -854,7 +844,7 @@ pub fn process_instruction(
         }
         3 => {
             // FinalizeWotsSpend: [pool(w), wots_buf(w), nf_acct(w), vault?(w), recipient?(w), relayer?(w)] |
-            // data: 916 bytes (917B with tag — fits under Solana 1,232B legacy MTU!)
+            // data: 844 bytes (845B with tag -> full 8-account signed tx = 1,215B < 1,232B legacy MTU!)
             let [pool_acct, wots_acct, nf_acct, tail @ ..] = accounts else {
                 return Err(PqRingError::InvalidInstruction.into());
             };
@@ -867,7 +857,6 @@ pub fn process_instruction(
             let mut off = 0usize;
             let root = wire::read_32(rest, &mut off).ok_or(PqRingError::InvalidInstruction)?;
             let nullifier = wire::read_32(rest, &mut off).ok_or(PqRingError::InvalidInstruction)?;
-            let spent_slot = wire::read_u64(rest, &mut off).ok_or(PqRingError::InvalidInstruction)?;
             let in_amount = wire::read_u64(rest, &mut off).ok_or(PqRingError::InvalidInstruction)?;
             let in_rho = wire::read_32(rest, &mut off).ok_or(PqRingError::InvalidInstruction)?;
             let leaf_index = wire::read_u32(rest, &mut off).ok_or(PqRingError::InvalidInstruction)?;
@@ -878,13 +867,12 @@ pub fn process_instruction(
                 i += 1;
             }
             let out1_amount = wire::read_u64(rest, &mut off).ok_or(PqRingError::InvalidInstruction)?;
-            let out1_pk = wire::read_32(rest, &mut off).ok_or(PqRingError::InvalidInstruction)?;
-            let out1_rho = wire::read_32(rest, &mut off).ok_or(PqRingError::InvalidInstruction)?;
+            let out1_comm = wire::read_32(rest, &mut off).ok_or(PqRingError::InvalidInstruction)?;
             let out2_amount = wire::read_u64(rest, &mut off).ok_or(PqRingError::InvalidInstruction)?;
-            let out2_pk = wire::read_32(rest, &mut off).ok_or(PqRingError::InvalidInstruction)?;
-            let out2_rho = wire::read_32(rest, &mut off).ok_or(PqRingError::InvalidInstruction)?;
+            let out2_comm = wire::read_32(rest, &mut off).ok_or(PqRingError::InvalidInstruction)?;
             let withdraw_amount = wire::read_u64(rest, &mut off).ok_or(PqRingError::InvalidInstruction)?;
             let relayer_fee = wire::read_u64(rest, &mut off).ok_or(PqRingError::InvalidInstruction)?;
+            let spent_slot = Clock::get()?.slot;
 
             let expected_vault = {
                 let mut pool_data = pool_acct.try_borrow_mut()?;
@@ -908,11 +896,9 @@ pub fn process_instruction(
                     leaf_index,
                     &siblings,
                     out1_amount,
-                    out1_pk,
-                    out1_rho,
+                    out1_comm,
                     out2_amount,
-                    out2_pk,
-                    out2_rho,
+                    out2_comm,
                     withdraw_amount,
                     relayer_fee,
                 )?;

@@ -183,7 +183,7 @@
   <section class="metrics">
     <div class="metric"><div class="m-val green" id="m-bal">25.00 USDC</div><div class="m-lbl">Shielded Pool Balance</div></div>
     <div class="metric"><div class="m-val cyan" id="m-notes">4 notes</div><div class="m-lbl">Depth-20 Anonymity Set</div></div>
-    <div class="metric"><div class="m-val violet" id="m-sbpf">176 KB</div><div class="m-lbl">Pinocchio sBPF Binary (0 Stack Errors)</div></div>
+    <div class="metric"><div class="m-val violet" id="m-sbpf">128.6K CUs</div><div class="m-lbl">4-Tx WOTS+ Spend (Real Agave SVM)</div></div>
     <div class="metric"><div class="m-val green" id="m-lean">13 / 13</div><div class="m-lbl">Lean 4 Theorems (0 sorry / 0 axioms)</div></div>
   </section>
 
@@ -255,6 +255,24 @@
       </div>
 
       <pre class="log" id="tx-log">Waiting for Step 1 — every button executes real Rust cryptography (pq-wots-ref, pq-core, pq-migration, Pinocchio program).</pre>
+    </div>
+  </section>
+
+  <!-- REAL AGAVE SVM COMPUTE UNITS & 7/7 ADVERSARIAL SECURITY SUITE -->
+  <section class="grid-2">
+    <div class="card">
+      <div class="card-head">
+        <span>Real Agave SVM Compute Units (Pinocchio sBPF · 221 KB)</span>
+        <span class="tag ok">AGAVE 4.4.1 · ALL 9 IXs VERIFIED</span>
+      </div>
+      <div class="card-body" id="agave-cu-rows"></div>
+    </div>
+    <div class="card">
+      <div class="card-head">
+        <span>Adversarial Security Suite (Real sBPF VM Execution)</span>
+        <span class="tag ok">7 / 7 ATTACKS REJECTED</span>
+      </div>
+      <div class="card-body" id="agave-atk-rows"></div>
     </div>
   </section>
 
@@ -405,6 +423,12 @@ async function boot() {
   ]);
   document.getElementById("m-bal").textContent = `${st.pool_balance_usdc.toFixed(2)} USDC`;
   document.getElementById("m-notes").textContent = `${st.anonymity_set_notes} notes`;
+  document.getElementById("agave-cu-rows").innerHTML = (au.agave_benchmarks || []).map(b =>
+    `<div class="row"><span><strong>${b.ix}</strong> <span class="muted">(${b.bytes})</span></span><span class="mono" style="color:var(--cyan)">${b.cus} CUs</span></div>`
+  ).join("");
+  document.getElementById("agave-atk-rows").innerHTML = (au.agave_attacks || []).map(a =>
+    `<div class="row"><span>${a.name}</span><span class="tag ok">${a.code}</span></div>`
+  ).join("");
   document.getElementById("thm-grid").innerHTML = au.theorems.map(t => `<div class="thm">✓ PqPrivacyRings.${t}</div>`).join("");
 }
 boot();
