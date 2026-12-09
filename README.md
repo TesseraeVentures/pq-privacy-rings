@@ -3,6 +3,7 @@
 End-to-end **post-quantum Privacy Rings on Solana** built with **Pinocchio** (zero Anchor), pure hash-based spend authorization (`WOTS+` via `sol_sha256`), quantum-safe encrypted note sealing (**NIST FIPS 203 `ML-KEM-768`** + `HKDF-SHA256` + `ChaCha20-Poly1305`), a **pure hash-based Depth-20 Goldilocks DEEP-ALI FRI-STARK** (zero elliptic curves, zero BN254, zero trusted setup), classical-to-PQ migration (`Ed25519-PoKoS`), and machine-checked **Lean 4** formal verification (`13 / 13` theorems, `0 sorry`, `0` custom axioms).
 
 > **Quantum Solana Hackathon (Dec 9–16, 2026)** · Tracks: **Privacy** & **Developer Tools**  
+> **Live Interactive Demo:** https://pq.whether.market  
 > **Live Solana Devnet Program ID:** [`2boJY5UyShGKDAdSvpXnQCUVJWZHVaUXKZqySJwA1KLo`](https://explorer.solana.com/address/2boJY5UyShGKDAdSvpXnQCUVJWZHVaUXKZqySJwA1KLo?cluster=devnet)
 
 ---
