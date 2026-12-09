@@ -641,7 +641,8 @@ fn handle_request(mut stream: TcpStream, state: Arc<Mutex<DemoState>>, ui_path: 
             );
         }
         ("GET", "/api/audit") => {
-            let devnet_program_id = std::env::var("DEVNET_PROGRAM_ID").ok();
+            let devnet_program_id = std::env::var("DEVNET_PROGRAM_ID")
+                .unwrap_or_else(|_| "2boJY5UyShGKDAdSvpXnQCUVJWZHVaUXKZqySJwA1KLo".to_string());
             send_json(
                 &mut stream,
                 "200 OK",
@@ -656,6 +657,7 @@ fn handle_request(mut stream: TcpStream, state: Arc<Mutex<DemoState>>, ui_path: 
                     "ts_sdk_tests_passing": 4,
                     "agave_svm_attacks_rejected": 7,
                     "devnet_program_id": devnet_program_id,
+                    "devnet_finalize_tx": "2jGwEPYXUERBBbwBuUDrUwLnwXtXLzwytrSNsJ6hjBxH5fbLFMzNPsayga8swJS49XR4xwjF8PiBDoFRPQDxa6VZ",
                     "agave_benchmarks": [
                         { "tag": 0, "ix": "InitPool", "bytes": "2B", "cus": "3,380", "note": "Const P2_EMPTY_ROOT + SHA-256 root" },
                         { "tag": 1, "ix": "PqShieldDeposit", "bytes": "73B", "cus": "647,671", "note": "SOL deposit CPI + dual depth-20 trees" },

@@ -1,6 +1,6 @@
 # Real Agave Solana SVM Benchmarks & Adversarial Security Audit
 
-Every number below was measured directly by executing the compiled Pinocchio sBPF binary (`target/deploy/pq_privacy_rings_program.so`, `227 KB`, built with Solana `platform-tools v1.54`) inside **Agave SVM (`LiteSVM 0.16.0` / `Agave 4.2.2` runtime)** via:
+Every number below was measured directly by executing the compiled Pinocchio sBPF binary (`target/deploy/pq_privacy_rings_program.so`, `221 KB`, built with Solana `platform-tools v1.54`) both **live on Solana Devnet** (`2boJY5UyShGKDAdSvpXnQCUVJWZHVaUXKZqySJwA1KLo`, `128,623 CUs` total 4-tx WOTS+ spend confirmed on-chain) and inside **Agave SVM (`LiteSVM 0.16.0` / `Agave 4.2.2` runtime)** via:
 
 ```bash
 cargo run --release --manifest-path examples/pq-svm-bench/Cargo.toml

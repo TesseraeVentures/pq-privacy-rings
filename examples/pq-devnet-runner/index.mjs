@@ -229,14 +229,22 @@ function buildSignedLegacyTx(instructions, payerKp, extraSigners, recentBlockhas
   return concatBytes([encodeShortVec(sigs.length), ...sigs, message]);
 }
 
-async function rpc(url, method, params = []) {
+async function rpc(url, method, params = [], attempt = 0) {
   const res = await fetch(url, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
   });
+  if (res.status === 429 && attempt < 6) {
+    await new Promise((r) => setTimeout(r, 1200 * (attempt + 1)));
+    return rpc(url, method, params, attempt + 1);
+  }
   const json = await res.json();
   if (json.error) {
+    if (json.error.code === 429 && attempt < 6) {
+      await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+      return rpc(url, method, params, attempt + 1);
+    }
     const err = new Error(`RPC ${method} error: ${json.error.message}`);
     err.rpcError = json.error;
     throw err;
@@ -244,9 +252,12 @@ async function rpc(url, method, params = []) {
   return json.result;
 }
 
-async function confirmSig(rpcUrl, sig, timeoutMs = 45_000) {
+async function confirmSig(rpcUrl, sig, timeoutMs = 60_000) {
+  const isRemote = !rpcUrl.includes("127.0.0.1") && !rpcUrl.includes("localhost");
+  const pollMs = isRemote ? 1600 : 400;
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
+    await new Promise((r) => setTimeout(r, pollMs));
     const st = await rpc(rpcUrl, "getSignatureStatuses", [[sig], { searchTransactionHistory: true }]);
     const info = st?.value?.[0];
     if (info) {
@@ -263,7 +274,6 @@ async function confirmSig(rpcUrl, sig, timeoutMs = 45_000) {
         return { sig, cus: tx?.meta?.computeUnitsConsumed ?? null, slot: tx?.slot ?? info.slot };
       }
     }
-    await new Promise((r) => setTimeout(r, 400));
   }
   throw new Error(`Timed out confirming ${sig}`);
 }

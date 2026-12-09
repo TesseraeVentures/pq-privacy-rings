@@ -2,7 +2,27 @@
 
 End-to-end **post-quantum Privacy Rings on Solana** built with **Pinocchio** (zero Anchor), pure hash-based spend authorization (`WOTS+` via `sol_sha256`), quantum-safe encrypted note sealing (**NIST FIPS 203 `ML-KEM-768`** + `HKDF-SHA256` + `ChaCha20-Poly1305`), a **pure hash-based Depth-20 Goldilocks DEEP-ALI FRI-STARK** (zero elliptic curves, zero BN254, zero trusted setup), classical-to-PQ migration (`Ed25519-PoKoS`), and machine-checked **Lean 4** formal verification (`13 / 13` theorems, `0 sorry`, `0` custom axioms).
 
-> **Quantum Solana Hackathon (Dec 9–16, 2026)** · Tracks: **Privacy** & **Developer Tools**
+> **Quantum Solana Hackathon (Dec 9–16, 2026)** · Tracks: **Privacy** & **Developer Tools**  
+> **Live Solana Devnet Program ID:** [`2boJY5UyShGKDAdSvpXnQCUVJWZHVaUXKZqySJwA1KLo`](https://explorer.solana.com/address/2boJY5UyShGKDAdSvpXnQCUVJWZHVaUXKZqySJwA1KLo?cluster=devnet)
+
+---
+
+## Live Solana Devnet Verification (Dec 9, 2026)
+
+Deployed `target/deploy/pq_privacy_rings_program.so` (`221 KB`, zero Anchor) to **Solana Devnet** and executed the full end-to-end PQ Privacy Rings lifecycle live via [`examples/pq-devnet-runner/index.mjs`](examples/pq-devnet-runner/index.mjs):
+
+| Step | Instruction | Real Devnet CUs | Live Solana Explorer Proof |
+| :---: | :--- | :---: | :--- |
+| Deploy | Pinocchio sBPF Binary (`221 KB`) | — | [`3Yswz9gQ…DpH4MJ7`](https://explorer.solana.com/tx/3Yswz9gQQVHCMFEsNQYjw254PGKJEDyCojNtaKNqkvSxJGQ7YAmsH81gFv5z9CZ6WkZAWYq2EjTUgkrtnDpH4MJ7?cluster=devnet) |
+| Tag `0` | `InitPool` (`2B`) | **`3,380`** | [`3XnUzCUb…iU31g2M`](https://explorer.solana.com/tx/3XnUzCUb7wsZWdWQUJbKTsptYjVSAWTMNgptTmyC2rKXkGA2TEwudraQaJPGztRck9PJQ3mLogRGW78b9iU31g2M?cluster=devnet) |
+| Tag `1` | `PqShieldDeposit` (SOL CPI + dual 20-depth trees) | **`647,765`** | [`3s7SzUi2…sgsKVo`](https://explorer.solana.com/tx/3s7SzUi28bGVRSwewQ9KoDJUyrEofvMn9a4Ya7xQxDUmTrTrStfyauFzrSTHfuYdFXEiZYxpMpCULdGKKsgsKVo?cluster=devnet) |
+| Tag `2` | `UploadWotsChunk #0` (`834B`, 23 chains) | **`31,452`** | [`5StyrbSE…tX6DwZ1`](https://explorer.solana.com/tx/5StyrbSEcHZhBqLZqcoj3Py7rfkHWWTe2igWgcFsh6H8FGQFJb5EZxGFzhJnA21eqB22NoTv1D6dRkuJ8tX6DwZ1?cluster=devnet) |
+| Tag `2` | `UploadWotsChunk #1` (`802B`, 22 chains) | **`34,316`** | [`64L2Pz3k…73EkET2`](https://explorer.solana.com/tx/64L2Pz3kTBD1ZBWQa18oYYRx35Z4xHSvZ1bVqfeszhH62HnFFX6VJB4XHedYVVb4EuKvUuX6coEs6ZXyP73EkET2?cluster=devnet) |
+| Tag `2` | `UploadWotsChunk #2` (`802B`, 22 chains) | **`33,250`** | [`2pKTxYXj…BAcy2pGw`](https://explorer.solana.com/tx/2pKTxYXjvyAVYweXScEbk1D98DRDXAuDfHms3iCuV2c83T5ytK7TmKDXLq2GQqHcJRQvYTzvfQbSUzusBAcy2pGw?cluster=devnet) |
+| Tag `3` | `FinalizeWotsSpend` (`845B`, real SOL payout) | **`29,605`** *(`128,623` total!)* | [`2jGwEPYX…RPQDxa6VZ`](https://explorer.solana.com/tx/2jGwEPYXUERBBbwBuUDrUwLnwXtXLzwytrSNsJ6hjBxH5fbLFMzNPsayga8swJS49XR4xwjF8PiBDoFRPQDxa6VZ?cluster=devnet) |
+| Attack | Live Devnet Nullifier Replay Attempt | **REJECTED** | On-chain rejection: `Custom(0x6006)` `NullifierAlreadySpent` |
+| Tag `4` | `MigrateClassicalToPq` (`113B`) | **`646,248`** | [`NeAhBmsF…1uUppUEg`](https://explorer.solana.com/tx/NeAhBmsFwneL41iDCEqhAcFybDKR21poE69uuHwwBGga9aXMkVN3RQPSJgpLQxkdMY7hcNo394hJoMP1uUppUEg?cluster=devnet) |
+| Tag `5` | `SetPqUpgradeAuthority` (`Ed25519-PoKoS`) | **`139`** | [`12snjR1K…X5dBDeX`](https://explorer.solana.com/tx/12snjR1KYrBuDUdhdKqaP45GnHVBJvxEa5ZZqwyEXk59EKowpCm6qWSUj4wTbvEzWWBmqFVXQUPbaBQXX5dBDeX?cluster=devnet) |
 
 ---
 
