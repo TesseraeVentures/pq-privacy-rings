@@ -233,85 +233,167 @@ fn pow7_fp2(x: Fp2) -> Fp2 {
     x4.mul(x3)
 }
 
-/// Evaluate a 32-periodic polynomial `f(i mod 32)` on `<omega_1024>` at `z_pow_32 = z^32`.
-fn eval_periodic_32(values: &[Fp; 32], z_pow_32: Fp2) -> Fp2 {
-    let w32 = Fp::two_adic_root(5);
-    let mut y32 = z_pow_32;
-    for _ in 0..5 {
-        y32 = y32.mul(y32);
+const OMEGA_5: Fp = Fp::two_adic_root(5);
+const OMEGA_10: Fp = Fp::two_adic_root(LOG_TRACE_LEN);
+const INV_32: Fp = match Fp::new(32).inv() {
+    Some(v) => v,
+    None => Fp::ZERO,
+};
+const INV_1024: Fp = match Fp::new(TRACE_LEN as u64).inv() {
+    Some(v) => v,
+    None => Fp::ZERO,
+};
+
+/// Montgomery batch inversion in `Fp2` using 1 field inversion instead of `N`.
+#[inline(never)]
+fn batch_inv_fp2<const N: usize>(vals: &mut [Fp2; N]) {
+    let mut prefix = [Fp2::ONE; N];
+    let mut acc = Fp2::ONE;
+    let mut i = 0;
+    while i < N {
+        prefix[i] = acc;
+        acc = acc.mul(vals[i]);
+        i += 1;
     }
-    let num = y32.sub(Fp2::ONE);
-    if num == Fp2::ZERO {
-        let mut wk = Fp::ONE;
-        for &v in values {
-            if z_pow_32 == Fp2::from_base(wk) {
-                return Fp2::from_base(v);
-            }
-            wk = wk.mul(w32);
-        }
+    let mut inv_acc = acc.inv().unwrap();
+    i = N;
+    while i > 0 {
+        i -= 1;
+        let orig = vals[i];
+        vals[i] = prefix[i].mul(inv_acc);
+        inv_acc = inv_acc.mul(orig);
     }
-    let inv32 = Fp::new(32).inv().unwrap();
-    let mut sum = Fp2::ZERO;
-    let mut wk = Fp::ONE;
-    for &v in values {
-        if v != Fp::ZERO {
-            let denom = z_pow_32.sub(Fp2::from_base(wk));
-            sum = sum.add(Fp2::from_base(v.mul(wk)).mul(denom.inv().unwrap()));
-        }
-        wk = wk.mul(w32);
-    }
-    sum.mul(num).mul_base(inv32)
 }
 
-/// Evaluate Lagrange selector `L_row(z)` which equals `1` at `omega^row` and `0` on `H \ {omega^row}`.
-#[inline]
-fn eval_lagrange_at_row(z: Fp2, z_h: Fp2, row: usize) -> Fp2 {
-    let omega = Fp::two_adic_root(LOG_TRACE_LEN);
-    let w_r = omega.pow(row as u64);
-    let inv_n = Fp::new(TRACE_LEN as u64).inv().unwrap();
-    let denom = z.sub(Fp2::from_base(w_r));
-    z_h.mul_base(w_r.mul(inv_n)).mul(denom.inv().unwrap())
-}
-
+/// Evaluate ALL 12 32-periodic Poseidon2 selectors & round-constant polynomials at `z_pow_32`
+/// using a SINGLE Montgomery batch inversion (1 `Fp2::inv` instead of ~240!).
+#[inline(never)]
 fn eval_poseidon2_periodic<H: Sha256Backend>(
     z_pow_32: Fp2,
 ) -> (Fp2, Fp2, Fp2, Fp2, [Fp2; POSEIDON2_WIDTH]) {
-    let mut s_init = [Fp::ZERO; 32];
-    let mut s_full = [Fp::ZERO; 32];
-    let mut s_part = [Fp::ZERO; 32];
-    let mut s_not_end = [Fp::ONE; 32];
-    s_init[0] = Fp::ONE;
-    s_not_end[31] = Fp::ZERO;
-    for r in 1..=POSEIDON2_FULL_ROUNDS_HALF {
-        s_full[r] = Fp::ONE;
+    let mut y32 = z_pow_32;
+    let mut k = 0;
+    while k < 5 {
+        y32 = y32.mul(y32);
+        k += 1;
     }
-    for r in (POSEIDON2_FULL_ROUNDS_HALF + 1)..=(POSEIDON2_FULL_ROUNDS_HALF + POSEIDON2_PARTIAL_ROUNDS)
-    {
-        s_part[r] = Fp::ONE;
-    }
-    for r in (POSEIDON2_FULL_ROUNDS_HALF + POSEIDON2_PARTIAL_ROUNDS + 1)..=POSEIDON2_TOTAL_ROUNDS {
-        s_full[r] = Fp::ONE;
+    let num = y32.sub(Fp2::ONE);
+
+    let mut basis = [Fp2::ZERO; 32];
+    if num == Fp2::ZERO {
+        let mut wk = Fp::ONE;
+        let mut i = 0;
+        while i < 32 {
+            if z_pow_32 == Fp2::from_base(wk) {
+                basis[i] = Fp2::ONE;
+                break;
+            }
+            wk = wk.mul(OMEGA_5);
+            i += 1;
+        }
+    } else {
+        let mut denoms = [Fp2::ONE; 32];
+        let mut wk = Fp::ONE;
+        let mut i = 0;
+        while i < 32 {
+            denoms[i] = z_pow_32.sub(Fp2::from_base(wk));
+            wk = wk.mul(OMEGA_5);
+            i += 1;
+        }
+        batch_inv_fp2(&mut denoms);
+        let scale = num.mul_base(INV_32);
+        wk = Fp::ONE;
+        i = 0;
+        while i < 32 {
+            basis[i] = scale.mul_base(wk).mul(denoms[i]);
+            wk = wk.mul(OMEGA_5);
+            i += 1;
+        }
     }
 
-    let is_init = eval_periodic_32(&s_init, z_pow_32);
-    let is_full = eval_periodic_32(&s_full, z_pow_32);
-    let is_part = eval_periodic_32(&s_part, z_pow_32);
-    let not_block_end = eval_periodic_32(&s_not_end, z_pow_32);
+    let is_init = basis[0];
+    let not_block_end = Fp2::ONE.sub(basis[31]);
+    let mut is_full = Fp2::ZERO;
+    let mut r = 1usize;
+    while r <= POSEIDON2_FULL_ROUNDS_HALF {
+        is_full = is_full.add(basis[r]);
+        r += 1;
+    }
+    let mut is_part = Fp2::ZERO;
+    while r <= POSEIDON2_FULL_ROUNDS_HALF + POSEIDON2_PARTIAL_ROUNDS {
+        is_part = is_part.add(basis[r]);
+        r += 1;
+    }
+    while r <= POSEIDON2_TOTAL_ROUNDS {
+        is_full = is_full.add(basis[r]);
+        r += 1;
+    }
 
     let mut rc_eval = [Fp2::ZERO; POSEIDON2_WIDTH];
-    for c in 0..POSEIDON2_WIDTH {
-        let mut vals = [Fp::ZERO; 32];
-        for r in 0..POSEIDON2_TOTAL_ROUNDS {
-            if r < POSEIDON2_FULL_ROUNDS_HALF
-                || r >= POSEIDON2_FULL_ROUNDS_HALF + POSEIDON2_PARTIAL_ROUNDS
-                || c == 0
-            {
-                vals[r + 1] = round_constant::<H>(r as u8, c as u8);
+    let mut round = 0usize;
+    while round < POSEIDON2_TOTAL_ROUNDS {
+        let b = basis[round + 1];
+        if round < POSEIDON2_FULL_ROUNDS_HALF
+            || round >= POSEIDON2_FULL_ROUNDS_HALF + POSEIDON2_PARTIAL_ROUNDS
+        {
+            let mut c = 0usize;
+            while c < POSEIDON2_WIDTH {
+                rc_eval[c] = rc_eval[c].add(b.mul_base(round_constant::<H>(round as u8, c as u8)));
+                c += 1;
             }
+        } else {
+            rc_eval[0] = rc_eval[0].add(b.mul_base(round_constant::<H>(round as u8, 0)));
         }
-        rc_eval[c] = eval_periodic_32(&vals, z_pow_32);
+        round += 1;
     }
     (is_init, is_full, is_part, not_block_end, rc_eval)
+}
+
+/// Batch-evaluate `N` Lagrange selectors `L_{rows[i]}(z)` using 1 single `Fp2::inv`.
+#[inline(never)]
+fn eval_lagrange_batch<const N: usize>(z: Fp2, z_h: Fp2, rows: &[usize; N]) -> [Fp2; N] {
+    let mut w_rs = [Fp::ZERO; N];
+    let mut denoms = [Fp2::ONE; N];
+    let mut i = 0;
+    while i < N {
+        let wr = OMEGA_10.pow(rows[i] as u64);
+        w_rs[i] = wr;
+        denoms[i] = z.sub(Fp2::from_base(wr));
+        i += 1;
+    }
+    batch_inv_fp2(&mut denoms);
+    let scale = z_h.mul_base(INV_1024);
+    let mut out = [Fp2::ZERO; N];
+    i = 0;
+    while i < N {
+        out[i] = scale.mul_base(w_rs[i]).mul(denoms[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Evaluate `sum_{step=0..48} L_{896+step}(z)` using 1 single `Fp2::inv` and sequential `omega` steps.
+#[inline(never)]
+fn eval_range_selector_sum(z: Fp2, z_h: Fp2) -> Fp2 {
+    let mut w_rs = [Fp::ZERO; RANGE_BITS];
+    let mut denoms = [Fp2::ONE; RANGE_BITS];
+    let mut wr = OMEGA_10.pow(RANGE_START_ROW as u64);
+    let mut i = 0;
+    while i < RANGE_BITS {
+        w_rs[i] = wr;
+        denoms[i] = z.sub(Fp2::from_base(wr));
+        wr = wr.mul(OMEGA_10);
+        i += 1;
+    }
+    batch_inv_fp2(&mut denoms);
+    let scale = z_h.mul_base(INV_1024);
+    let mut sum = Fp2::ZERO;
+    i = 0;
+    while i < RANGE_BITS {
+        sum = sum.add(denoms[i].mul_base(w_rs[i]));
+        i += 1;
+    }
+    sum.mul(scale)
 }
 
 /// Evaluate ALL AIR constraints combined with `alpha` at `z in Fp2`.
@@ -381,16 +463,25 @@ pub fn eval_air_constraints_fp2<H: Sha256Backend>(
     }
 
     // --- C. Constant-carry columns on rows 0..1022 ---
-    let omega = Fp::two_adic_root(LOG_TRACE_LEN);
-    let not_last = z.sub(Fp2::from_base(omega.pow((TRACE_LEN - 1) as u64)));
+    let not_last = z.sub(Fp2::from_base(OMEGA_10.pow((TRACE_LEN - 1) as u64)));
     for ccol in [COL_CARRY_IDX, COL_CARRY_IN, COL_CARRY_OUT1, COL_CARRY_OUT2] {
         push(not_last.mul(next[ccol].sub(cur[ccol])));
     }
     // `COL_ACC_IDX` stays constant within each 32-row block (updates only at Merkle block boundaries)
     push(not_block_end.mul(next[COL_ACC_IDX].sub(cur[COL_ACC_IDX])));
 
+    // Batch-invert all 15 fixed boundary rows (1 Fp2::inv) and 20 Merkle link rows (1 Fp2::inv)
+    const FIXED_ROWS: [usize; 15] = [
+        0, 31, 63, 64, 95, 127, 767, 768, 799, 831, 832, 863, 895, RANGE_START_ROW,
+        RANGE_START_ROW + RANGE_BITS,
+    ];
+    let fl = eval_lagrange_batch(z, z_h, &FIXED_ROWS);
+    let (l0, l31, l63, l64, l95, l127, l767, l768, l799, l831, l832, l863, l895, l896, l944) = (
+        fl[0], fl[1], fl[2], fl[3], fl[4], fl[5], fl[6], fl[7], fl[8], fl[9], fl[10], fl[11],
+        fl[12], fl[13], fl[14],
+    );
+
     // --- D. Exact Value Conservation at row 0 ---
-    let l0 = eval_lagrange_at_row(z, z_h, 0);
     let pub_out = Fp2::from_base(Fp::new(pub_in.withdraw_amount).add(Fp::new(pub_in.relayer_fee)));
     push(l0.mul(cur[COL_CARRY_IN].sub(cur[COL_CARRY_OUT1]).sub(cur[COL_CARRY_OUT2]).sub(pub_out)));
 
@@ -400,19 +491,16 @@ pub fn eval_air_constraints_fp2<H: Sha256Backend>(
     push(l0.mul(cur[6]));
     push(l0.mul(cur[7]));
 
-    let l31 = eval_lagrange_at_row(z, z_h, 31);
     push(l31.mul(next[0].sub(cur[0]).sub(cur[COL_CARRY_IDX])));
     for c in 1..8 {
         push(l31.mul(next[c].sub(cur[c])));
     }
 
-    let l63 = eval_lagrange_at_row(z, z_h, 63);
     for c in 0..4 {
         push(l63.mul(cur[c].sub(Fp2::from_base(pub_in.nullifier[c]))));
     }
 
     // --- F. Blocks 2..3: Input Note Commitment `C_in` ---
-    let l64 = eval_lagrange_at_row(z, z_h, 64);
     push(l64.mul(cur[0].sub(cur[COL_CARRY_IN])));
     push(l64.mul(cur[1].sub(Fp2::from_base(pub_in.asset_id))));
     push(l64.mul(cur[4].sub(Fp2::from_base(Fp::new(STARK_DOM_NOTE)))));
@@ -420,23 +508,24 @@ pub fn eval_air_constraints_fp2<H: Sha256Backend>(
     push(l64.mul(cur[6]));
     push(l64.mul(cur[7]));
 
-    let l95 = eval_lagrange_at_row(z, z_h, 95);
     for c in 4..8 {
         push(l95.mul(next[c].sub(cur[c])));
     }
 
     // --- G. Blocks 4..23: Depth-20 Unlinkable Merkle Path + leaf_index accumulation ---
-    let l127 = eval_lagrange_at_row(z, z_h, 127);
     push(l127.mul(cur[COL_ACC_IDX])); // acc_leaf_idx starts at 0 before level 0
 
     let one_minus_bit = Fp2::ONE.sub(next[COL_BIT_A]);
+    const MERKLE_LINK_ROWS: [usize; P2_TREE_DEPTH] = [
+        127, 159, 191, 223, 255, 287, 319, 351, 383, 415, 447, 479, 511, 543, 575, 607, 639, 671,
+        703, 735,
+    ];
+    let ml = eval_lagrange_batch(z, z_h, &MERKLE_LINK_ROWS);
     let mut sum_merkle_sel = Fp2::ZERO;
     let mut sum_pow2_sel = Fp2::ZERO;
     for lvl in 0..P2_TREE_DEPTH {
-        let link_row = 32 * (4 + lvl) - 1; // 127, 159, ..., 735
-        let lr = eval_lagrange_at_row(z, z_h, link_row);
-        sum_merkle_sel = sum_merkle_sel.add(lr);
-        sum_pow2_sel = sum_pow2_sel.add(lr.mul_base(Fp::new(1u64 << lvl)));
+        sum_merkle_sel = sum_merkle_sel.add(ml[lvl]);
+        sum_pow2_sel = sum_pow2_sel.add(ml[lvl].mul_base(Fp::new(1u64 << lvl)));
     }
     for k in 0..4 {
         push(sum_merkle_sel.mul(one_minus_bit).mul(next[k].sub(cur[k])));
@@ -449,62 +538,50 @@ pub fn eval_air_constraints_fp2<H: Sha256Backend>(
     );
 
     // Terminal Merkle root & leaf_index match at row 767 (end of Block 23)
-    let l767 = eval_lagrange_at_row(z, z_h, 767);
     for c in 0..4 {
         push(l767.mul(cur[c].sub(Fp2::from_base(pub_in.merkle_root[c]))));
     }
     push(l767.mul(cur[COL_ACC_IDX].sub(cur[COL_CARRY_IDX])));
 
     // --- H. Blocks 24..25: Output Note 1 Commitment ---
-    let l768 = eval_lagrange_at_row(z, z_h, 768);
     push(l768.mul(cur[0].sub(cur[COL_CARRY_OUT1])));
     push(l768.mul(cur[1].sub(Fp2::from_base(pub_in.asset_id))));
     push(l768.mul(cur[4].sub(Fp2::from_base(Fp::new(STARK_DOM_NOTE)))));
     push(l768.mul(cur[5].sub(Fp2::from_base(Fp::new(8)))));
     push(l768.mul(cur[6]));
     push(l768.mul(cur[7]));
-    let l799 = eval_lagrange_at_row(z, z_h, 799);
     for c in 4..8 {
         push(l799.mul(next[c].sub(cur[c])));
     }
-    let l831 = eval_lagrange_at_row(z, z_h, 831);
     for c in 0..4 {
         push(l831.mul(cur[c].sub(Fp2::from_base(pub_in.out1_commitment[c]))));
     }
 
     // --- I. Blocks 26..27: Output Note 2 Commitment ---
-    let l832 = eval_lagrange_at_row(z, z_h, 832);
     push(l832.mul(cur[0].sub(cur[COL_CARRY_OUT2])));
     push(l832.mul(cur[1].sub(Fp2::from_base(pub_in.asset_id))));
     push(l832.mul(cur[4].sub(Fp2::from_base(Fp::new(STARK_DOM_NOTE)))));
     push(l832.mul(cur[5].sub(Fp2::from_base(Fp::new(8)))));
     push(l832.mul(cur[6]));
     push(l832.mul(cur[7]));
-    let l863 = eval_lagrange_at_row(z, z_h, 863);
     for c in 4..8 {
         push(l863.mul(next[c].sub(cur[c])));
     }
-    let l895 = eval_lagrange_at_row(z, z_h, 895);
     for c in 0..4 {
         push(l895.mul(cur[c].sub(Fp2::from_base(pub_in.out2_commitment[c]))));
     }
 
     // --- J. 48-Bit Binary Range Proofs on in_amt, out1_amt, out2_amt (rows 896..944) ---
-    let l896 = eval_lagrange_at_row(z, z_h, RANGE_START_ROW);
     push(l896.mul(cur[COL_ACC_IN]));
     push(l896.mul(cur[COL_ACC_OUT1]));
     push(l896.mul(cur[COL_ACC_OUT2]));
 
-    let mut range_sel = Fp2::ZERO;
-    for step in 0..RANGE_BITS {
-        range_sel = range_sel.add(eval_lagrange_at_row(z, z_h, RANGE_START_ROW + step));
-    }
+    let range_sel = eval_range_selector_sum(z, z_h);
     let two = Fp::new(2);
     push(range_sel.mul(next[COL_ACC_IN].sub(cur[COL_ACC_IN].mul_base(two)).sub(cur[COL_BIT_A])));
     push(range_sel.mul(next[COL_ACC_OUT1].sub(cur[COL_ACC_OUT1].mul_base(two)).sub(cur[COL_BIT_B])));
     push(range_sel.mul(next[COL_ACC_OUT2].sub(cur[COL_ACC_OUT2].mul_base(two)).sub(cur[COL_BIT_C])));
 
-    let l944 = eval_lagrange_at_row(z, z_h, RANGE_START_ROW + RANGE_BITS);
     push(l944.mul(cur[COL_ACC_IN].sub(cur[COL_CARRY_IN])));
     push(l944.mul(cur[COL_ACC_OUT1].sub(cur[COL_CARRY_OUT1])));
     push(l944.mul(cur[COL_ACC_OUT2].sub(cur[COL_CARRY_OUT2])));

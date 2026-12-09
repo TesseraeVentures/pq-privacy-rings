@@ -45,13 +45,13 @@ impl Fp {
 
     #[inline]
     pub const fn add(self, rhs: Self) -> Self {
-        let a = self.canonical() as u128;
-        let b = rhs.canonical() as u128;
-        let s = a + b;
-        if s >= GOLDILOCKS_P as u128 {
-            Self((s - GOLDILOCKS_P as u128) as u64)
+        let a = self.canonical();
+        let b = rhs.canonical();
+        let (sum, carry) = a.overflowing_add(b);
+        if carry {
+            Self::new(sum.wrapping_add(EPSILON))
         } else {
-            Self(s as u64)
+            Self::new(sum)
         }
     }
 
@@ -76,12 +76,26 @@ impl Fp {
         }
     }
 
-    #[inline]
+    /// Fast 64x64 -> 128-bit multiply using only native 64-bit ops (avoids slow sBPF `__multi3`),
+    /// followed by Goldilocks shift-reduction (`2^64 == EPSILON mod P`).
+    #[inline(always)]
     pub const fn mul(self, rhs: Self) -> Self {
-        let prod = (self.canonical() as u128) * (rhs.canonical() as u128);
-        // Fast Goldilocks reduction using 2^64 == EPSILON (mod P)
-        let lo = prod as u64;
-        let hi = (prod >> 64) as u64;
+        let a = self.canonical();
+        let b = rhs.canonical();
+        let a_lo = a & EPSILON;
+        let a_hi = a >> 32;
+        let b_lo = b & EPSILON;
+        let b_hi = b >> 32;
+
+        let p0 = a_lo * b_lo;
+        let p1 = a_lo * b_hi;
+        let p2 = a_hi * b_lo;
+        let p3 = a_hi * b_hi;
+
+        let mid = (p0 >> 32) + (p1 & EPSILON) + (p2 & EPSILON);
+        let lo = (p0 & EPSILON) | (mid << 32);
+        let hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);
+
         let hi_hi = hi >> 32;
         let hi_lo = hi & EPSILON;
 
@@ -89,6 +103,17 @@ impl Fp {
         let t0 = if borrow { t0.wrapping_sub(EPSILON) } else { t0 };
         let t1 = hi_lo * EPSILON;
         let (res, carry) = t0.overflowing_add(t1);
+        let res = if carry { res.wrapping_add(EPSILON) } else { res };
+        Self::new(res)
+    }
+
+    /// Multiply by `2^k` (`1 <= k <= 6`) in 6 native 64-bit instructions (`2^64 == EPSILON mod P`).
+    #[inline(always)]
+    pub const fn mul_pow2(self, k: u32) -> Self {
+        let a = self.canonical();
+        let lo = a << k;
+        let hi = a >> (64 - k);
+        let (res, carry) = lo.overflowing_add(hi * EPSILON);
         let res = if carry { res.wrapping_add(EPSILON) } else { res };
         Self::new(res)
     }

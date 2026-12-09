@@ -2,7 +2,10 @@ use pq_core::fri::{
     fri_prove, fri_verify, FriError, Sha256Transcript, FRI_BLOWUP, FRI_COSET_SHIFT, FRI_NUM_QUERIES,
 };
 use pq_core::goldilocks::{evaluate_coset_lde, intt_in_place, ntt_in_place, Fp, Fp2, GOLDILOCKS_P};
-use pq_core::poseidon2::{poseidon2_compress, poseidon2_hash};
+use pq_core::poseidon2::{
+    derive_round_constant_sha256, poseidon2_compress, poseidon2_hash, POSEIDON2_RC,
+    POSEIDON2_TOTAL_ROUNDS, POSEIDON2_WIDTH,
+};
 use pq_core::seal::{
     open_note, seal_note_with_seed, sealed_notes_batch_hash, MlKemViewingKeypair, NotePlaintext,
     SealError, SEALED_NOTE_BYTES,
@@ -57,6 +60,16 @@ fn poseidon2_determinism_and_avalanche() {
     let s1 = poseidon2_hash::<HostSha256>(1, &[Fp::new(100), Fp::new(200)]);
     let s2 = poseidon2_hash::<HostSha256>(2, &[Fp::new(100), Fp::new(200)]);
     assert_ne!(s1, s2);
+
+    // Audit every single compile-time round constant against SHA256("PQ_P2_RC_V1" || round || col)
+    for r in 0..POSEIDON2_TOTAL_ROUNDS {
+        for c in 0..POSEIDON2_WIDTH {
+            assert_eq!(
+                Fp::new(POSEIDON2_RC[r][c]),
+                derive_round_constant_sha256::<HostSha256>(r as u8, c as u8)
+            );
+        }
+    }
 }
 
 #[test]

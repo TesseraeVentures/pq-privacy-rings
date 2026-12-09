@@ -6,7 +6,7 @@
 use pq_wots_ref::Sha256Backend;
 
 use crate::goldilocks::{bytes32_to_fp4, fp4_to_bytes32, Fp};
-use crate::poseidon2::{poseidon2_compress, poseidon2_hash};
+use crate::poseidon2::{poseidon2_compress, poseidon2_compress_const, poseidon2_hash};
 
 pub const P2_TREE_DEPTH: usize = 20;
 pub const P2_ROOT_HISTORY: usize = 32;
@@ -45,20 +45,32 @@ pub fn p2_nullifier<H: Sha256Backend>(sk_seed: &[u8; 32], leaf_index: u32) -> [F
     poseidon2_hash::<H>(DOM_P2_NULLIFIER, &inputs)
 }
 
-/// Precompute depth-20 empty subtree Poseidon2 digests.
-pub fn p2_zero_hashes<H: Sha256Backend>() -> [[Fp; 4]; P2_TREE_DEPTH] {
+const fn compute_p2_zero_hashes() -> [[Fp; 4]; P2_TREE_DEPTH] {
     let mut zeros = [[Fp::ZERO; 4]; P2_TREE_DEPTH];
     let mut lvl = 1;
     while lvl < P2_TREE_DEPTH {
-        zeros[lvl] = poseidon2_compress::<H>(zeros[lvl - 1], zeros[lvl - 1]);
+        zeros[lvl] = poseidon2_compress_const(zeros[lvl - 1], zeros[lvl - 1]);
         lvl += 1;
     }
     zeros
 }
 
+/// Compile-time depth-20 empty subtree Poseidon2 digests (0 runtime CUs on Solana sBPF).
+pub const P2_ZERO_HASHES: [[Fp; 4]; P2_TREE_DEPTH] = compute_p2_zero_hashes();
+
+/// Compile-time empty depth-20 Poseidon2 Merkle root (0 runtime CUs on Solana sBPF).
+pub const P2_EMPTY_ROOT: [Fp; 4] =
+    poseidon2_compress_const(P2_ZERO_HASHES[P2_TREE_DEPTH - 1], P2_ZERO_HASHES[P2_TREE_DEPTH - 1]);
+
+/// Return precomputed depth-20 empty subtree Poseidon2 digests.
+#[inline(always)]
+pub fn p2_zero_hashes<H: Sha256Backend>() -> [[Fp; 4]; P2_TREE_DEPTH] {
+    P2_ZERO_HASHES
+}
+
+#[inline(always)]
 pub fn p2_empty_root<H: Sha256Backend>() -> [Fp; 4] {
-    let zeros = p2_zero_hashes::<H>();
-    poseidon2_compress::<H>(zeros[P2_TREE_DEPTH - 1], zeros[P2_TREE_DEPTH - 1])
+    P2_EMPTY_ROOT
 }
 
 /// Verify a depth-20 Poseidon2 Merkle authentication path (used by prover witness checker & tests).

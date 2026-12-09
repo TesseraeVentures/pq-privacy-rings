@@ -1,0 +1,27 @@
+[package]
+name = "pq-svm-bench"
+version = "0.1.0"
+edition = "2021"
+authors = ["Tesserae Ventures"]
+license = "MIT OR Apache-2.0"
+description = "Real Agave SVM (LiteSVM) end-to-end sBPF execution, exact Compute Unit (CU) benchmark, and adversarial attack suite for PQ Privacy Rings."
+
+[dependencies]
+pq-wots-ref = { path = "../../crates/wots-ref", features = ["std"] }
+pq-core = { path = "../../crates/pq-core", features = ["std"] }
+pq-migration = { path = "../../crates/pq-migration" }
+pq-privacy-rings-program = { path = "../../program", features = ["no-entrypoint"] }
+litesvm = "=0.16.0"
+solana-account = "4.3.0"
+solana-address = "~2.6.1"
+solana-compute-budget-interface = "3.0.0"
+solana-instruction = "~3.4.0"
+solana-instruction-error = "~2.4.0"
+solana-keypair = "3.1.2"
+solana-message = "4.2.4"
+solana-sdk-ids = "3.1.0"
+solana-signer = "3.0.1"
+solana-transaction = "4.1.6"
+solana-transaction-error = "~3.3.1"
+hex = "0.4.3"
+serde_json = "1.0"

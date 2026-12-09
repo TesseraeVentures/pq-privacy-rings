@@ -625,6 +625,9 @@ pub fn finalize_stark_spend_state(
     {
         return Err(PqRingError::NotInitialized);
     }
+    if nf_account.discriminator == DISC_NULLIFIER && nf_account.spent == 1 {
+        return Err(PqRingError::NullifierAlreadySpent);
+    }
     if wots_buf.chunks_mask != WotsVerificationBuffer::ALL_CHUNKS_MASK {
         return Err(PqRingError::WotsIncomplete);
     }
@@ -638,9 +641,6 @@ pub fn finalize_stark_spend_state(
     }
     if !pool_is_known_p2_root(pool, stark_buf.merkle_root) {
         return Err(PqRingError::UnknownRoot);
-    }
-    if nf_account.discriminator == DISC_NULLIFIER && nf_account.spent == 1 {
-        return Err(PqRingError::NullifierAlreadySpent);
     }
 
     // Finalize WOTS+ public key hash check
@@ -712,6 +712,33 @@ pub fn set_upgrade_authority_state(
     Ok(())
 }
 
+/// Helper: transfer lamports out of a program-owned vault account (zero-CPI Pinocchio transfer).
+fn transfer_from_program_vault(
+    program_id: &Address,
+    expected_vault: &[u8; 32],
+    vault_acct: &mut AccountView,
+    dest_acct: &mut AccountView,
+    amount: u64,
+) -> Result<(), PqRingError> {
+    if amount == 0 {
+        return Ok(());
+    }
+    if !vault_acct.owned_by(program_id) || !ct_eq_32(vault_acct.address().as_array(), expected_vault) {
+        return Err(PqRingError::Unauthorized);
+    }
+    let vault_bal = vault_acct.lamports();
+    let new_vault_bal = vault_bal
+        .checked_sub(amount)
+        .ok_or(PqRingError::ValueConservationFailed)?;
+    let new_dest_bal = dest_acct
+        .lamports()
+        .checked_add(amount)
+        .ok_or(PqRingError::ArithmeticOverflow)?;
+    vault_acct.set_lamports(new_vault_bal);
+    dest_acct.set_lamports(new_dest_bal);
+    Ok(())
+}
+
 /// Pinocchio sBPF entrypoint dispatcher.
 pub fn process_instruction(
     program_id: &Address,
@@ -724,7 +751,7 @@ pub fn process_instruction(
             if accounts.len() < 4 || rest.is_empty() {
                 return Err(PqRingError::InvalidInstruction.into());
             }
-            if !accounts[1].is_signer() {
+            if !accounts[0].owned_by(program_id) || !accounts[1].is_signer() {
                 return Err(PqRingError::Unauthorized.into());
             }
             let auth = *accounts[1].address().as_array();
@@ -739,13 +766,10 @@ pub fn process_instruction(
         1 => {
             // PqShieldDeposit: [pool(w), depositor(s), vault?(w), system_program?] |
             // data: [amount(8) || pk_hash(32) || rho(32)]
-            let [_pool_acct, depositor, ..] = accounts else {
-                return Err(PqRingError::InvalidInstruction.into());
-            };
-            if rest.len() != 72 {
+            if accounts.len() < 2 || rest.len() != 72 {
                 return Err(PqRingError::InvalidInstruction.into());
             }
-            if !depositor.is_signer() {
+            if !accounts[0].owned_by(program_id) || !accounts[1].is_signer() {
                 return Err(PqRingError::Unauthorized.into());
             }
             let mut amt = [0u8; 8];
@@ -755,8 +779,22 @@ pub fn process_instruction(
             pk_hash.copy_from_slice(&rest[8..40]);
             rho.copy_from_slice(&rest[40..72]);
             let amount = u64::from_le_bytes(amt);
-            // If native SOL vault & System Program accounts are passed, execute real lamport deposit CPI!
+            // Validate registered vault address before moving lamports via System Program CPI.
             if accounts.len() >= 4 {
+                let expected_vault = {
+                    let pool_data = accounts[0].try_borrow()?;
+                    if pool_data.len() < PqPrivacyRingPool::LEN {
+                        return Err(PqRingError::AccountTooSmall.into());
+                    }
+                    let pool = unsafe { &*(pool_data.as_ptr() as *const PqPrivacyRingPool) };
+                    if pool.discriminator != DISC_POOL {
+                        return Err(PqRingError::NotInitialized.into());
+                    }
+                    pool.vault
+                };
+                if !ct_eq_32(accounts[2].address().as_array(), &expected_vault) {
+                    return Err(PqRingError::Unauthorized.into());
+                }
                 pinocchio_system::instructions::Transfer {
                     from: &accounts[1],
                     to: &accounts[2],
@@ -774,7 +812,7 @@ pub fn process_instruction(
             if accounts.len() < 2 || rest.len() < 97 {
                 return Err(PqRingError::InvalidInstruction.into());
             }
-            if !accounts[1].is_signer() {
+            if !accounts[0].owned_by(program_id) || !accounts[1].is_signer() {
                 return Err(PqRingError::Unauthorized.into());
             }
             let chunk_idx = rest[0];
@@ -815,11 +853,17 @@ pub fn process_instruction(
             Ok(())
         }
         3 => {
-            // FinalizeWotsSpend: [pool(w), wots_buf(w), nf_acct(w), recipient?(w), relayer?(w)] |
-            // data: 884 bytes (fits under Solana 1,232B legacy MTU!)
-            let [pool_acct, wots_acct, nf_acct, ..] = accounts else {
+            // FinalizeWotsSpend: [pool(w), wots_buf(w), nf_acct(w), vault?(w), recipient?(w), relayer?(w)] |
+            // data: 916 bytes (917B with tag — fits under Solana 1,232B legacy MTU!)
+            let [pool_acct, wots_acct, nf_acct, tail @ ..] = accounts else {
                 return Err(PqRingError::InvalidInstruction.into());
             };
+            if !pool_acct.owned_by(program_id)
+                || !wots_acct.owned_by(program_id)
+                || !nf_acct.owned_by(program_id)
+            {
+                return Err(PqRingError::Unauthorized.into());
+            }
             let mut off = 0usize;
             let root = wire::read_32(rest, &mut off).ok_or(PqRingError::InvalidInstruction)?;
             let nullifier = wire::read_32(rest, &mut off).ok_or(PqRingError::InvalidInstruction)?;
@@ -842,35 +886,56 @@ pub fn process_instruction(
             let withdraw_amount = wire::read_u64(rest, &mut off).ok_or(PqRingError::InvalidInstruction)?;
             let relayer_fee = wire::read_u64(rest, &mut off).ok_or(PqRingError::InvalidInstruction)?;
 
-            let mut pool_data = pool_acct.try_borrow_mut()?;
-            let mut wots_data = wots_acct.try_borrow_mut()?;
-            let mut nf_data = nf_acct.try_borrow_mut()?;
-            let pool = PqPrivacyRingPool::from_bytes_mut(&mut pool_data)
-                .ok_or(PqRingError::AccountTooSmall)?;
-            let wots = WotsVerificationBuffer::from_bytes_mut(&mut wots_data)
-                .ok_or(PqRingError::AccountTooSmall)?;
-            let nf = SpentNullifier::from_bytes_mut(&mut nf_data)
-                .ok_or(PqRingError::AccountTooSmall)?;
-            finalize_wots_spend_state(
-                pool,
-                wots,
-                nf,
-                root,
-                nullifier,
-                spent_slot,
-                in_amount,
-                in_rho,
-                leaf_index,
-                &siblings,
-                out1_amount,
-                out1_pk,
-                out1_rho,
-                out2_amount,
-                out2_pk,
-                out2_rho,
-                withdraw_amount,
-                relayer_fee,
-            )?;
+            let expected_vault = {
+                let mut pool_data = pool_acct.try_borrow_mut()?;
+                let mut wots_data = wots_acct.try_borrow_mut()?;
+                let mut nf_data = nf_acct.try_borrow_mut()?;
+                let pool = PqPrivacyRingPool::from_bytes_mut(&mut pool_data)
+                    .ok_or(PqRingError::AccountTooSmall)?;
+                let wots = WotsVerificationBuffer::from_bytes_mut(&mut wots_data)
+                    .ok_or(PqRingError::AccountTooSmall)?;
+                let nf = SpentNullifier::from_bytes_mut(&mut nf_data)
+                    .ok_or(PqRingError::AccountTooSmall)?;
+                finalize_wots_spend_state(
+                    pool,
+                    wots,
+                    nf,
+                    root,
+                    nullifier,
+                    spent_slot,
+                    in_amount,
+                    in_rho,
+                    leaf_index,
+                    &siblings,
+                    out1_amount,
+                    out1_pk,
+                    out1_rho,
+                    out2_amount,
+                    out2_pk,
+                    out2_rho,
+                    withdraw_amount,
+                    relayer_fee,
+                )?;
+                pool.vault
+            };
+            if let [vault_acct, recipient_acct, rest_accts @ ..] = tail {
+                transfer_from_program_vault(
+                    program_id,
+                    &expected_vault,
+                    vault_acct,
+                    recipient_acct,
+                    withdraw_amount,
+                )?;
+                if let [relayer_acct, ..] = rest_accts {
+                    transfer_from_program_vault(
+                        program_id,
+                        &expected_vault,
+                        vault_acct,
+                        relayer_acct,
+                        relayer_fee,
+                    )?;
+                }
+            }
             Ok(())
         }
         4 => {
@@ -882,7 +947,10 @@ pub fn process_instruction(
             if rest.len() != 112 {
                 return Err(PqRingError::InvalidInstruction.into());
             }
-            if !migrator.is_signer() {
+            if !pool_acct.owned_by(program_id)
+                || !nf_acct.owned_by(program_id)
+                || !migrator.is_signer()
+            {
                 return Err(PqRingError::Unauthorized.into());
             }
             let mut cnf = [0u8; 32];
@@ -916,7 +984,7 @@ pub fn process_instruction(
             if accounts.len() < 2 || rest.len() != 72 {
                 return Err(PqRingError::InvalidInstruction.into());
             }
-            if !accounts[1].is_signer() {
+            if !accounts[0].owned_by(program_id) || !accounts[1].is_signer() {
                 return Err(PqRingError::Unauthorized.into());
             }
             let mut pq_msig = [0u8; 32];
@@ -942,7 +1010,11 @@ pub fn process_instruction(
             let [pool_acct, stark_acct, owner_acct, ..] = accounts else {
                 return Err(PqRingError::InvalidInstruction.into());
             };
-            if !owner_acct.is_signer() || rest.is_empty() {
+            if !pool_acct.owned_by(program_id)
+                || !stark_acct.owned_by(program_id)
+                || !owner_acct.is_signer()
+                || rest.is_empty()
+            {
                 return Err(PqRingError::Unauthorized.into());
             }
             let pool_addr = *pool_acct.address().as_array();
@@ -963,7 +1035,7 @@ pub fn process_instruction(
             let [stark_acct, owner_acct, ..] = accounts else {
                 return Err(PqRingError::InvalidInstruction.into());
             };
-            if !owner_acct.is_signer() || rest.len() < 2 {
+            if !stark_acct.owned_by(program_id) || !owner_acct.is_signer() || rest.len() < 2 {
                 return Err(PqRingError::Unauthorized.into());
             }
             let owner = *owner_acct.address().as_array();
@@ -974,28 +1046,61 @@ pub fn process_instruction(
             Ok(())
         }
         8 => {
-            // FinalizeStarkPrivateSpend: [pool(w), wots_buf(w), stark_buf(w), nf_acct(w)] | data: [slot(8)]
-            let [pool_acct, wots_acct, stark_acct, nf_acct, ..] = accounts else {
+            // FinalizeStarkPrivateSpend: [pool(w), wots_buf(w), stark_buf(w), nf_acct(w), vault?(w), recipient?(w), relayer?(w)]
+            // data: [slot(8)]
+            let [pool_acct, wots_acct, stark_acct, nf_acct, tail @ ..] = accounts else {
                 return Err(PqRingError::InvalidInstruction.into());
             };
             if rest.len() != 8 {
                 return Err(PqRingError::InvalidInstruction.into());
             }
+            if !pool_acct.owned_by(program_id)
+                || !wots_acct.owned_by(program_id)
+                || !stark_acct.owned_by(program_id)
+                || !nf_acct.owned_by(program_id)
+            {
+                return Err(PqRingError::Unauthorized.into());
+            }
             let mut slot = [0u8; 8];
             slot.copy_from_slice(rest);
-            let mut pool_data = pool_acct.try_borrow_mut()?;
-            let mut wots_data = wots_acct.try_borrow_mut()?;
-            let mut stark_data = stark_acct.try_borrow_mut()?;
-            let mut nf_data = nf_acct.try_borrow_mut()?;
-            let pool = PqPrivacyRingPool::from_bytes_mut(&mut pool_data)
-                .ok_or(PqRingError::AccountTooSmall)?;
-            let wots = WotsVerificationBuffer::from_bytes_mut(&mut wots_data)
-                .ok_or(PqRingError::AccountTooSmall)?;
-            let stark = StarkVerificationBuffer::from_bytes_mut(&mut stark_data)
-                .ok_or(PqRingError::AccountTooSmall)?;
-            let nf = SpentNullifier::from_bytes_mut(&mut nf_data)
-                .ok_or(PqRingError::AccountTooSmall)?;
-            finalize_stark_spend_state(pool, wots, stark, nf, u64::from_le_bytes(slot))?;
+            let pool_addr = *pool_acct.address().as_array();
+            let (expected_vault, withdraw_amount, relayer_fee) = {
+                let mut pool_data = pool_acct.try_borrow_mut()?;
+                let mut wots_data = wots_acct.try_borrow_mut()?;
+                let mut stark_data = stark_acct.try_borrow_mut()?;
+                let mut nf_data = nf_acct.try_borrow_mut()?;
+                let pool = PqPrivacyRingPool::from_bytes_mut(&mut pool_data)
+                    .ok_or(PqRingError::AccountTooSmall)?;
+                let wots = WotsVerificationBuffer::from_bytes_mut(&mut wots_data)
+                    .ok_or(PqRingError::AccountTooSmall)?;
+                let stark = StarkVerificationBuffer::from_bytes_mut(&mut stark_data)
+                    .ok_or(PqRingError::AccountTooSmall)?;
+                let nf = SpentNullifier::from_bytes_mut(&mut nf_data)
+                    .ok_or(PqRingError::AccountTooSmall)?;
+                if !ct_eq_32(&stark.pool, &pool_addr) {
+                    return Err(PqRingError::Unauthorized.into());
+                }
+                finalize_stark_spend_state(pool, wots, stark, nf, u64::from_le_bytes(slot))?;
+                (pool.vault, stark.withdraw_amount, stark.relayer_fee)
+            };
+            if let [vault_acct, recipient_acct, rest_accts @ ..] = tail {
+                transfer_from_program_vault(
+                    program_id,
+                    &expected_vault,
+                    vault_acct,
+                    recipient_acct,
+                    withdraw_amount,
+                )?;
+                if let [relayer_acct, ..] = rest_accts {
+                    transfer_from_program_vault(
+                        program_id,
+                        &expected_vault,
+                        vault_acct,
+                        relayer_acct,
+                        relayer_fee,
+                    )?;
+                }
+            }
             Ok(())
         }
         _ => Err(PqRingError::InvalidInstruction.into()),

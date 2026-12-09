@@ -3,12 +3,18 @@
   "version": "0.1.0",
   "license": "MIT OR Apache-2.0",
   "type": "module",
-  "description": "TypeScript/JavaScript client SDK for Hash-Based PQ Privacy Rings on Solana (WOTS+, SHA-256 Merkle tree, chunked transaction builders).",
+  "description": "Zero-dependency TypeScript/JavaScript client SDK for Hash-Based PQ Privacy Rings on Solana (WOTS+, depth-20 SHA-256 Merkle tree, MTU-safe Pinocchio instruction builders, STARK chunkers, and account decoders).",
   "exports": {
     ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.mjs"
+    },
+    "./wots": {
       "types": "./src/wots.d.ts",
       "import": "./src/wots.mjs"
-    }
+    },
+    "./instructions": "./src/instructions.mjs",
+    "./client": "./src/client.mjs"
   },
   "scripts": {
     "test": "node --test test/*.test.mjs"

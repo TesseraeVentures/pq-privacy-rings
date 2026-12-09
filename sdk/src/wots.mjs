@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 
 export const WOTS_W = 16;
 export const WOTS_MAX_STEP = 15;
@@ -21,6 +21,19 @@ const DOMAIN_NOTE = te.encode("PQ_NOTE_V1");
 const DOMAIN_NULLIFIER = te.encode("PQ_NF_V1");
 const DOMAIN_MERKLE_NODE = te.encode("PQ_NODE_V1");
 const DOMAIN_SPEND_MSG = te.encode("PQ_SPEND_V1");
+const DOMAIN_MIGRATE_MSG = te.encode("PQ_MIGRATE_V1");
+const DOMAIN_POKOS = te.encode("PQ_POKOS_V1");
+
+/** @returns {Uint8Array} */
+export function randomBytes32() {
+  return new Uint8Array(randomBytes(32));
+}
+
+/** @param {Uint8Array} a @param {Uint8Array} b @returns {boolean} */
+export function ctEq32(a, b) {
+  if (a.length !== 32 || b.length !== 32) return false;
+  return timingSafeEqual(a, b);
+}
 
 /** @param {Uint8Array[]} slices @returns {Uint8Array} */
 export function sha256v(slices) {
@@ -160,6 +173,48 @@ export function zeroHashes() {
   return zeros;
 }
 
+export function computePokosCommitment(classicalSeed, recoveryPqPkHash) {
+  return sha256v([DOMAIN_POKOS, classicalSeed, recoveryPqPkHash]);
+}
+
+export function verifyPokosCommitment(classicalSeed, recoveryPqPkHash, expectedCommitment) {
+  return ctEq32(computePokosCommitment(classicalSeed, recoveryPqPkHash), expectedCommitment);
+}
+
+export function computeMigrationDigest({
+  classicalPool,
+  classicalNullifier,
+  pqPool,
+  amount,
+  newPqCommitment,
+  newP2Commitment,
+}) {
+  return sha256v([
+    DOMAIN_MIGRATE_MSG,
+    classicalPool,
+    classicalNullifier,
+    pqPool,
+    u64le(amount),
+    newPqCommitment,
+    newP2Commitment,
+  ]);
+}
+
+export function verifyMerklePath(leaf, leafIndex, siblings, expectedRoot) {
+  if (siblings.length !== TREE_DEPTH) {
+    throw new Error(`Expected ${TREE_DEPTH} Merkle siblings, got ${siblings.length}`);
+  }
+  let cur = leaf;
+  let idx = leafIndex >>> 0;
+  for (let lvl = 0; lvl < TREE_DEPTH; lvl += 1) {
+    cur = (idx & 1) === 0
+      ? hashMerkleNode(cur, siblings[lvl])
+      : hashMerkleNode(siblings[lvl], cur);
+    idx >>>= 1;
+  }
+  return ctEq32(cur, expectedRoot);
+}
+
 export class IncrementalMerkleTree {
   constructor() {
     const zeros = zeroHashes();
@@ -168,15 +223,21 @@ export class IncrementalMerkleTree {
     this.roots = Array.from({ length: ROOT_HISTORY_SIZE }, () => new Uint8Array(32));
     this.roots[0] = hashMerkleNode(zeros[TREE_DEPTH - 1], zeros[TREE_DEPTH - 1]);
     this.frontier = Array.from({ length: TREE_DEPTH }, () => new Uint8Array(32));
+    this.leaves = [];
   }
 
   currentRoot() {
     return this.roots[this.currentRootIndex];
   }
 
+  isKnownRoot(root) {
+    return this.roots.some((r) => ctEq32(r, root));
+  }
+
   insert(leaf) {
     const zeros = zeroHashes();
     const leafIndex = this.nextLeafIndex;
+    this.leaves.push(new Uint8Array(leaf));
     let cur = leaf;
     let idx = leafIndex;
     for (let lvl = 0; lvl < TREE_DEPTH; lvl += 1) {
@@ -192,5 +253,28 @@ export class IncrementalMerkleTree {
     this.currentRootIndex = (this.currentRootIndex + 1) % ROOT_HISTORY_SIZE;
     this.roots[this.currentRootIndex] = cur;
     return { leafIndex, root: cur };
+  }
+
+  getProof(leafIndex) {
+    if (leafIndex < 0 || leafIndex >= this.leaves.length) {
+      throw new Error(`Leaf index ${leafIndex} out of bounds (len=${this.leaves.length})`);
+    }
+    const zeros = zeroHashes();
+    let levelNodes = this.leaves.slice();
+    const siblings = [];
+    let curIdx = leafIndex;
+    for (let lvl = 0; lvl < TREE_DEPTH; lvl += 1) {
+      const sibIdx = curIdx ^ 1;
+      siblings.push(sibIdx < levelNodes.length ? levelNodes[sibIdx] : zeros[lvl]);
+      const next = [];
+      for (let j = 0; j < levelNodes.length; j += 2) {
+        const left = levelNodes[j];
+        const right = j + 1 < levelNodes.length ? levelNodes[j + 1] : zeros[lvl];
+        next.push(hashMerkleNode(left, right));
+      }
+      levelNodes = next;
+      curIdx >>= 1;
+    }
+    return { leaf: this.leaves[leafIndex], leafIndex, siblings, root: this.currentRoot() };
   }
 }
